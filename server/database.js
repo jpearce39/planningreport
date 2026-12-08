@@ -7,8 +7,15 @@ const databaseUrl = process.env.DATABASE_URL
 
 if (!databaseUrl) throw new Error('DATABASE_URL must be set to a PostgreSQL connection string')
 
+const connectionUrl = new URL(databaseUrl)
+const connectionOptions = connectionUrl.searchParams.get('options')
+connectionUrl.searchParams.set(
+  'options',
+  [connectionOptions, '-c search_path=public'].filter(Boolean).join(' '),
+)
+
 export const pool = new Pool({
-  connectionString: databaseUrl,
+  connectionString: connectionUrl.toString(),
   ssl: process.env.NODE_ENV === 'production' ? { rejectUnauthorized: false } : undefined,
 })
 
