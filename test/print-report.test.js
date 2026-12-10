@@ -29,8 +29,8 @@ test('print formatter uses the generated development summary when no custom summ
     storeys: '2',
     summaryVehicleAccess: 'New crossover',
     parkingArrangements: [
-      { arrangement: 'Onsite parking', other: '' },
-      { arrangement: 'Onsite parking', other: '' },
+      { arrangement: 'Single Garage', other: '' },
+      { arrangement: 'Single Garage', other: '' },
     ],
   }, 'Planning report', '', 0, 0, '')
 

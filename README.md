@@ -31,7 +31,7 @@ The home screen lists the signed-in user's projects from the API. **Create proje
 | --- | --- |
 | 1 | `address`; Vicmap lookup is initiated here, with sample defaults applied if the lookup fails so every field stays editable |
 | 2 | `zone`, `zoneDescription`, `overlays`, `lga`; all values remain editable |
-| 3 | `dwellings`, `storeys`, `parking`, `parkingOther` |
+| 3 | `dwellings`, `storeys`, and per-dwelling parking (`Single Garage`, `Double Garage`, `Single Garage + Tandem park`, or custom `Other`) |
 | 4 | `existing` site condition |
 | 5 | `siteArea` in square metres |
 | 6 | `frontage` in metres |

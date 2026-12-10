@@ -3,6 +3,7 @@ import { buildPrintableReportHtml } from './report-print.js'
 import { buildDevelopmentSummary } from '../shared/development-summary.js'
 import { persistReportImages } from '../shared/report-images.js'
 import { nameInitials } from '../shared/account.js'
+import { normalizeParkingArrangement, parkingArrangementOptions } from '../shared/parking-arrangements.js'
 import AdminPanel, { PasswordChangePanel } from './AdminPanel.tsx'
 import './App.css'
 
@@ -116,10 +117,9 @@ function parkingArrangementsFor(report: Pick<Report, 'dwellings' | 'parking' | '
   const dwellingCount = Math.max(1, Number(report.dwellings) || 1)
   const existing = Array.isArray(report.parkingArrangements) ? report.parkingArrangements : []
   const useLegacyValue = existing.length === 0
-  return Array.from({ length: Math.max(dwellingCount, existing.length) }, (_, index) => existing[index] || {
-    arrangement: useLegacyValue ? report.parking || 'Onsite parking' : 'Onsite parking',
-    other: useLegacyValue ? report.parkingOther || '' : '',
-  })
+  return Array.from({ length: Math.max(dwellingCount, existing.length) }, (_, index) => normalizeParkingArrangement(existing[index] || (useLegacyValue
+    ? { arrangement: report.parking || 'Single Garage', other: report.parkingOther || '' }
+    : { arrangement: 'Single Garage', other: '' })))
 }
 
 function App() {
@@ -204,7 +204,9 @@ function App() {
   }
   const goToStep = (nextStep: number) => { setStep(Math.min(Math.max(nextStep, 0), steps.length - 1)) }
   const beginProject = () => {
-    setReport(withAppealRights({ ...blankReport, images: { ...blankReport.images }, maxHeight: 'None specified.' }))
+    const newReport = { ...blankReport, images: { ...blankReport.images }, maxHeight: 'None specified.' }
+    newReport.parkingArrangements = Array.from({ length: Math.max(1, Number(newReport.dwellings) || 1) }, () => ({ arrangement: 'Single Garage', other: '' }))
+    setReport(withAppealRights(newReport))
     setProjectId(null)
     setSaved(false)
     setSaveError('')
@@ -444,7 +446,7 @@ function StepContentBody({ step: displayStep, report, update, lookup, lookupStat
   const step = displayStep >= 17 ? displayStep + 1 : displayStep
   if (step === 0) return <div className="stack"><Field label="Project address" value={report.address} onChange={(v: string) => update('address', v)} placeholder="12 Example Street, Carlton VIC 3053" hint="Use the street address for the parcel you are assessing." /><button className="lookup" onClick={lookup}>⌕ {lookupState}</button></div>
   if (step === 1) return <div className="stack"><div className="data-card"><span className="data-label">VICMAP RESULT / {report.lga || 'AWAITING LOOKUP'}</span><Field label="Zone code" value={report.zone} onChange={(v: string) => update('zone', v)} placeholder="GRZ1" /><Field label="Zone description" value={report.zoneDescription} onChange={(v: string) => update('zoneDescription', v)} placeholder="General Residential Zone" /><OverlayFields value={report.overlays} onChange={(v: string) => update('overlays', v)} /></div><p className="question">Does this look right? Edit any field if the Vicmap result needs correcting.</p></div>
-  if (step === 2) { const arrangements = parkingArrangementsFor(report); const updateArrangement = (index: number, patch: Partial<ParkingArrangement>) => { const next = [...arrangements]; next[index] = { ...next[index], ...patch }; update('parkingArrangements', next) }; return <div className="stack"><Field label="Proposed dwellings" value={report.dwellings} onChange={(v: string) => update('dwellings', v)} type="number" placeholder="2" /><Field label="Development storeys" value={report.storeys} onChange={(v: string) => update('storeys', v)} type="number" placeholder="2" /><span className="group-label">Parking arrangement by dwelling</span>{Array.from({ length: dwellings }, (_, index) => { const parking = arrangements[index]; return <div className="data-card space-card" key={index}><span className="data-label">DWELLING {index + 1} / PARKING</span><Options value={parking.arrangement} onChange={(value: string) => updateArrangement(index, { arrangement: value })} options={['Onsite parking', 'No onsite parking', 'Other']} />{parking.arrangement === 'Other' && <Field label={`Describe parking arrangement for dwelling ${index + 1}`} value={parking.other} onChange={(value: string) => updateArrangement(index, { other: value })} placeholder="e.g. Car stacker system" />}</div>})}</div> }
+  if (step === 2) { const arrangements = parkingArrangementsFor(report); const updateArrangement = (index: number, patch: Partial<ParkingArrangement>) => { const next = [...arrangements]; next[index] = { ...next[index], ...patch }; update('parkingArrangements', next) }; return <div className="stack"><Field label="Proposed dwellings" value={report.dwellings} onChange={(v: string) => update('dwellings', v)} type="number" placeholder="2" /><Field label="Development storeys" value={report.storeys} onChange={(v: string) => update('storeys', v)} type="number" placeholder="2" /><span className="group-label">Parking arrangement by dwelling</span>{Array.from({ length: dwellings }, (_, index) => { const parking = arrangements[index]; return <div className="data-card space-card" key={index}><span className="data-label">DWELLING {index + 1} / PARKING</span><Options value={parking.arrangement} onChange={(value: string) => updateArrangement(index, { arrangement: value })} options={parkingArrangementOptions} />{parking.arrangement === 'Other' && <Field label={`Describe parking arrangement for dwelling ${index + 1}`} value={parking.other} onChange={(value: string) => updateArrangement(index, { other: value })} placeholder="Describe the parking arrangement" />}</div>})}</div> }
   if (step === 3) return <Options value={report.existing} onChange={(v: string) => update('existing', v)} options={['Single storey dwelling', 'Double storey dwelling', 'Vacant']} />
   if (step === 4) return <div className="stack"><Field label="Site area" value={report.siteArea} onChange={(v: string) => update('siteArea', v)} type="number" placeholder="612" hint="Square metres (m²)" /><SiteAreaMap report={report} /><p className="question">The red boundary shows the parcel used for the site area calculation. You can replace the area above if required.</p></div>
   if (step === 5) return <Field label="Site frontage" value={report.frontage} onChange={(v: string) => update('frontage', v)} type="number" placeholder="15.2" hint="Metres" />

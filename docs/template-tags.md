@@ -68,7 +68,7 @@ Available inside the loop: `{label}` (`Dwelling 1`, `Dwelling 2`, …), `{seclud
 
 ## Parking arrangements loop
 
-Each proposed dwelling has an independent parking arrangement. The `{#parkingArrangements}` and `{/parkingArrangements}` markers must each be in their own paragraph, and the paragraph between them repeats once per dwelling:
+Each proposed dwelling has an independent parking arrangement: `Single Garage`, `Double Garage`, `Single Garage + Tandem park`, or `Other` with a custom description. The `{#parkingArrangements}` and `{/parkingArrangements}` markers must each be in their own paragraph, and the paragraph between them repeats once per dwelling:
 
 ```
 {#parkingArrangements}

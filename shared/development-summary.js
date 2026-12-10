@@ -1,3 +1,5 @@
+import { normalizeParkingArrangement } from './parking-arrangements.js'
+
 const storeyDescriptions = {
   1: 'single-storey',
   2: 'double-storey',
@@ -25,13 +27,13 @@ function parkingDescription(report) {
   const dwellings = Math.max(1, Number(report.dwellings) || 1)
   const arrangements = Array.isArray(report.parkingArrangements) ? report.parkingArrangements : []
   const parking = Array.from({ length: Math.max(dwellings, arrangements.length) }, (_, index) => {
-    const arrangement = arrangements[index] || {
-      arrangement: report.parking || 'Onsite parking',
+    const arrangement = normalizeParkingArrangement(arrangements[index] || {
+      arrangement: report.parking || 'Single Garage',
       other: report.parkingOther || '',
-    }
+    })
     const description = arrangement.arrangement === 'Other'
       ? arrangement.other || 'other parking'
-      : arrangement.arrangement || 'Onsite parking'
+      : arrangement.arrangement || 'Single Garage'
     const label = arrangement.arrangement === 'Other' ? description : description.toLowerCase()
     return `Dwelling ${index + 1}: ${label}`
   })

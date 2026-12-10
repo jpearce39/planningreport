@@ -124,8 +124,8 @@ test('Word template renders the generated development summary', () => {
     summaryVehicleAccess: 'New crossover',
     summaryFacade: 'Traditional',
     parkingArrangements: [
-      { arrangement: 'Onsite parking', other: '' },
-      { arrangement: 'Onsite parking', other: '' },
+      { arrangement: 'Single Garage', other: '' },
+      { arrangement: 'Single Garage', other: '' },
     ],
   })
   doc.render({ summary })
