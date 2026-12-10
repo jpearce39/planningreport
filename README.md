@@ -1,4 +1,4 @@
-# PLAN / VIC
+# PLAN / VIC - SUBSCRIPTION-BASED SERVICE
 
 Town planning report generator for Victorian residential development projects.
 
