@@ -12,6 +12,7 @@ import { buildDevelopmentDescription } from './development-description.js'
 import { buildSideRearSetbackData } from './side-rear-setback-data.js'
 import { buildWallsOnBoundaryData } from './walls-on-boundary-data.js'
 import { buildDevelopmentSummary } from '../shared/development-summary.js'
+import { canCreateProject, canManageAccount, planDefinitions, stripePriceIds, subscriptionAccountUpdate, verifyStripeSignature } from './billing.js'
 
 const app = express()
 const port = Number(process.env.PORT || 3001)
@@ -23,7 +24,7 @@ const geocoderUrl = 'https://geocode.arcgis.com/arcgis/rest/services/World/Geoco
 const imageryUrl = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/export'
 const serviceSpatialReference = '3857'
 
-app.use(express.json({ limit: '25mb' }))
+app.use(express.json({ limit: '25mb', verify: (request, response, buffer) => { request.rawBody = Buffer.from(buffer) } }))
 app.use((request, response, next) => {
   const origin = request.headers.origin
   if (origin && allowedOrigins.has(origin)) {
@@ -51,7 +52,19 @@ async function userFromRequest(request) {
   const token = cookieValue(request, 'plan_vic_session')
   if (!token) return null
   const result = await pool.query(
-    'SELECT users.id, users.name, users.email, users.role, users.must_change_password AS "mustChangePassword" FROM users JOIN sessions ON sessions.user_id = users.id WHERE sessions.token = $1 AND sessions.expires_at > $2',
+    `SELECT users.id, users.name, users.email, users.role, users.must_change_password AS "mustChangePassword",
+      accounts.id AS "accountId", accounts.plan_key AS "planKey", accounts.subscription_status AS "subscriptionStatus",
+      accounts.project_limit AS "projectLimit", accounts.seat_limit AS "seatLimit",
+      accounts.subscription_period_start::double precision AS "periodStart", accounts.subscription_period_end::double precision AS "periodEnd",
+      accounts.free_payment_method_verified AS "freePaymentMethodVerified",
+      account_members.role AS "accountRole",
+      (SELECT COUNT(*)::integer FROM project_usage WHERE project_usage.account_id = accounts.id
+        AND (accounts.plan_key = 'free' OR project_usage.created_at >= COALESCE(accounts.subscription_period_start, 0))
+        AND (accounts.plan_key = 'free' OR project_usage.created_at < COALESCE(accounts.subscription_period_end, 0))) AS "periodProjectCount"
+     FROM users JOIN sessions ON sessions.user_id = users.id
+     LEFT JOIN account_members ON account_members.user_id = users.id
+     LEFT JOIN accounts ON accounts.id = account_members.account_id
+     WHERE sessions.token = $1 AND sessions.expires_at > $2`,
     [token, Date.now()],
   )
   return result.rows[0] || null
@@ -71,7 +84,165 @@ async function requireAdmin(request, response, next) {
   if (request.user.role !== 'admin' || request.user.mustChangePassword) return response.status(403).json({ error: 'Administrator access required' })
   next()
 }
-function publicUser(user) { return { id: user.id, name: user.name, email: user.email, role: user.role || 'user', mustChangePassword: Boolean(user.mustChangePassword) } }
+function publicUser(user) {
+  const account = user.accountId ? {
+    accountId: user.accountId,
+    planKey: user.planKey,
+    subscriptionStatus: user.subscriptionStatus,
+    projectLimit: user.projectLimit,
+    seatLimit: user.seatLimit,
+    periodStart: user.periodStart,
+    periodEnd: user.periodEnd,
+    freePaymentMethodVerified: Boolean(user.freePaymentMethodVerified),
+    periodProjectCount: Number(user.periodProjectCount || 0),
+    accountRole: user.accountRole,
+  } : {}
+  const canStart = user.accountId && (user.planKey === 'free'
+    ? Boolean(user.freePaymentMethodVerified) && Number(user.periodProjectCount || 0) < 1
+    : ['active', 'trialing'].includes(user.subscriptionStatus) && Number(user.periodEnd) > Date.now()
+      && (user.projectLimit == null || Number(user.periodProjectCount || 0) < Number(user.projectLimit)))
+  return { id: user.id, name: user.name, email: user.email, role: user.role || 'user', mustChangePassword: Boolean(user.mustChangePassword), ...account, canCreateProject: Boolean(canStart) }
+}
+
+async function stripeRequest(path, fields, method = 'POST', idempotencyKey = null) {
+  const key = process.env.STRIPE_SECRET_KEY
+  if (!key) throw new Error('Stripe is not configured; set STRIPE_SECRET_KEY')
+  const url = new URL(`https://api.stripe.com/v1/${path}`)
+  const body = new URLSearchParams(fields)
+  if (method === 'GET') for (const [name, value] of body) url.searchParams.set(name, value)
+  const result = await fetch(url, {
+    method,
+    headers: {
+      Authorization: `Bearer ${key}`,
+      ...(method === 'POST' ? { 'Content-Type': 'application/x-www-form-urlencoded' } : {}),
+      ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+    },
+    body: method === 'POST' ? body : undefined,
+  })
+  const payload = await result.json()
+  if (!result.ok) throw new Error(payload?.error?.message || `Stripe returned ${result.status}`)
+  return payload
+}
+
+async function annualStripePrice(planKey) {
+  const priceId = stripePriceIds()[planKey]
+  if (!priceId) return null
+  const price = await stripeRequest(`prices/${encodeURIComponent(priceId)}`, {}, 'GET')
+  if (price.active !== true || price.recurring?.interval !== 'year') {
+    throw new Error(`Stripe Price for ${planKey} must be active and billed annually`)
+  }
+  return price
+}
+
+async function createBillingCheckout(accountId, mode, planKey, fields) {
+  const client = await pool.connect()
+  let idempotencyKey
+  let sessionExpiresAt
+  try {
+    await client.query('BEGIN')
+    await client.query('SELECT id FROM accounts WHERE id = $1 FOR UPDATE', [accountId])
+    const existing = await client.query('SELECT * FROM billing_checkouts WHERE account_id = $1 FOR UPDATE', [accountId])
+    const current = existing.rows[0]
+    if (current && (Number(current.expires_at) > Date.now() || current.status === 'creating')) {
+      if (current.mode !== mode || current.plan_key !== planKey || current.status === 'completed') {
+        await client.query('ROLLBACK')
+        return { conflict: true }
+      }
+      if (current.status === 'open' && Number(current.session_expires_at) > Date.now() && current.checkout_url) {
+        await client.query('COMMIT')
+        return { url: current.checkout_url }
+      }
+      idempotencyKey = current.idempotency_key
+      sessionExpiresAt = Math.floor(Number(current.session_expires_at) / 1000)
+      if (current.status === 'open' && current.stripe_session_id && sessionExpiresAt * 1000 <= Date.now()) {
+        const remoteSession = await stripeRequest(`checkout/sessions/${encodeURIComponent(current.stripe_session_id)}`, {}, 'GET')
+        if (remoteSession.status === 'complete') {
+          await client.query("UPDATE billing_checkouts SET status = 'completed' WHERE account_id = $1", [accountId])
+          if (mode === 'subscription') {
+            await client.query("UPDATE accounts SET subscription_status = 'pending' WHERE id = $1 AND stripe_subscription_id IS NULL", [accountId])
+          }
+          await client.query('COMMIT')
+          return { conflict: true }
+        }
+        if (remoteSession.status === 'open') {
+          await stripeRequest(
+            `checkout/sessions/${encodeURIComponent(current.stripe_session_id)}/expire`,
+            {},
+            'POST',
+            `planning-report-expire-${current.idempotency_key}`,
+          )
+        } else if (remoteSession.status !== 'expired') {
+          await client.query('ROLLBACK')
+          return { conflict: true }
+        }
+        idempotencyKey = crypto.randomUUID()
+        sessionExpiresAt = Math.floor(Date.now() / 1000) + 60 * 60
+        await client.query(
+          `UPDATE billing_checkouts SET mode = $1, plan_key = $2, idempotency_key = $3,
+            stripe_session_id = NULL, checkout_url = NULL, status = 'creating',
+            expires_at = $4, session_expires_at = $5, created_at = $6 WHERE account_id = $7`,
+          [mode, planKey, idempotencyKey, (sessionExpiresAt + 3 * 24 * 60 * 60) * 1000, sessionExpiresAt * 1000, Date.now(), accountId],
+        )
+      }
+    } else {
+      idempotencyKey = crypto.randomUUID()
+      sessionExpiresAt = Math.floor(Date.now() / 1000) + 60 * 60
+      await client.query(
+        `INSERT INTO billing_checkouts (account_id, mode, plan_key, idempotency_key, status, expires_at, session_expires_at, created_at)
+         VALUES ($1, $2, $3, $4, 'creating', $5, $6, $7)
+         ON CONFLICT (account_id) DO UPDATE SET mode = EXCLUDED.mode, plan_key = EXCLUDED.plan_key,
+           idempotency_key = EXCLUDED.idempotency_key, stripe_session_id = NULL, checkout_url = NULL,
+           status = 'creating', expires_at = EXCLUDED.expires_at,
+           session_expires_at = EXCLUDED.session_expires_at, created_at = EXCLUDED.created_at`,
+        [accountId, mode, planKey, idempotencyKey, (sessionExpiresAt + 3 * 24 * 60 * 60) * 1000, sessionExpiresAt * 1000, Date.now()],
+      )
+    }
+    await client.query('COMMIT')
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
+
+  fields.expires_at = String(sessionExpiresAt)
+  fields['metadata[checkoutKey]'] = idempotencyKey
+  if (mode === 'subscription') fields['subscription_data[metadata][checkoutKey]'] = idempotencyKey
+  else fields['setup_intent_data[metadata][checkoutKey]'] = idempotencyKey
+  const session = await stripeRequest('checkout/sessions', fields, 'POST', `planning-report-${idempotencyKey}`)
+  if (typeof session.url !== 'string' || typeof session.id !== 'string') throw new Error('Stripe did not return a valid Checkout Session')
+  await pool.query(
+    `UPDATE billing_checkouts SET stripe_session_id = $1, checkout_url = $2, status = 'open',
+      expires_at = $3 + $4, session_expires_at = $3
+     WHERE account_id = $5 AND idempotency_key = $6 AND status = 'creating'`,
+    [session.id, session.url, Number(session.expires_at || sessionExpiresAt) * 1000, 3 * 24 * 60 * 60 * 1000, accountId, idempotencyKey],
+  )
+  return { url: session.url }
+}
+
+async function companyMembership(userId) {
+  const result = await pool.query(
+    `SELECT account_members.user_id AS "userId", account_members.account_id AS "accountId",
+      account_members.role, accounts.owner_user_id AS "ownerUserId", accounts.plan_key AS "planKey",
+      accounts.subscription_status AS "subscriptionStatus", accounts.seat_limit AS "seatLimit",
+      accounts.project_limit AS "projectLimit", accounts.subscription_period_end::double precision AS "periodEnd",
+      accounts.company_name AS "companyName", accounts.company_address AS "companyAddress",
+      accounts.company_template_updated_at::double precision AS "templateUpdatedAt",
+      accounts.stripe_customer_id AS "stripeCustomerId",
+      accounts.stripe_subscription_id AS "stripeSubscriptionId"
+     FROM account_members JOIN accounts ON accounts.id = account_members.account_id
+     WHERE account_members.user_id = $1`,
+    [userId],
+  )
+  return result.rows[0] || null
+}
+
+async function requireModerator(request, response, next) {
+  const membership = await companyMembership(request.user.id)
+  if (!membership || !canManageAccount(membership, membership.accountId)) return response.status(403).json({ error: 'Company moderator access required' })
+  request.membership = membership
+  next()
+}
 function zoneClause(zone) {
   const normalized = String(zone || '').trim().toUpperCase()
   const match = normalized.match(/^(GRZ|NRZ|RGZ)(\d+)$/)
@@ -238,11 +409,20 @@ app.post('/api/auth/register', async (request, response) => {
   const normalizedEmail = email.trim().toLowerCase()
   const credentials = hashPassword(password)
   const user = { id: id(), name: name.trim(), email: normalizedEmail, passwordHash: credentials.hash, salt: credentials.salt, createdAt: Date.now(), role: 'user', mustChangePassword: false }
+  const client = await pool.connect()
   try {
-    await pool.query('INSERT INTO users (id, name, email, password_hash, salt, created_at, role) VALUES ($1, $2, $3, $4, $5, $6, $7)', [user.id, user.name, user.email, user.passwordHash, user.salt, user.createdAt, user.role])
+    await client.query('BEGIN')
+    await client.query('INSERT INTO users (id, name, email, password_hash, salt, created_at, role) VALUES ($1, $2, $3, $4, $5, $6, $7)', [user.id, user.name, user.email, user.passwordHash, user.salt, user.createdAt, user.role])
+    const accountId = id()
+    await client.query('INSERT INTO accounts (id, owner_user_id, company_name) VALUES ($1, $2, $3)', [accountId, user.id, user.name])
+    await client.query("INSERT INTO account_members (user_id, account_id, role, joined_at) VALUES ($1, $2, 'moderator', $3)", [user.id, accountId, user.createdAt])
+    await client.query('COMMIT')
   } catch (error) {
+    await client.query('ROLLBACK')
     if (error.code === '23505') return response.status(409).json({ error: 'An account with that email already exists' })
     throw error
+  } finally {
+    client.release()
   }
   return createSession(response, user)
 })
@@ -260,8 +440,19 @@ async function createSession(response, user) {
   const expiresAt = Date.now() + 1000 * 60 * 60 * 24 * 30
   await pool.query('DELETE FROM sessions WHERE expires_at <= $1', [Date.now()])
   await pool.query('INSERT INTO sessions (token, user_id, expires_at) VALUES ($1, $2, $3)', [token, user.id, expiresAt])
+  const accountResult = await pool.query(
+    `SELECT accounts.id AS "accountId", accounts.plan_key AS "planKey", accounts.subscription_status AS "subscriptionStatus",
+      accounts.project_limit AS "projectLimit", accounts.seat_limit AS "seatLimit",
+      accounts.subscription_period_start::double precision AS "periodStart", accounts.subscription_period_end::double precision AS "periodEnd",
+      accounts.free_payment_method_verified AS "freePaymentMethodVerified", account_members.role AS "accountRole",
+      (SELECT COUNT(*)::integer FROM project_usage WHERE project_usage.account_id = accounts.id
+        AND (accounts.plan_key = 'free' OR project_usage.created_at >= COALESCE(accounts.subscription_period_start, 0))
+        AND (accounts.plan_key = 'free' OR project_usage.created_at < COALESCE(accounts.subscription_period_end, 0))) AS "periodProjectCount"
+     FROM account_members JOIN accounts ON accounts.id = account_members.account_id WHERE account_members.user_id = $1`,
+    [user.id],
+  )
   response.setHeader('Set-Cookie', `plan_vic_session=${token}; ${sessionCookieAttributes}; Max-Age=2592000`)
-  return response.json({ user: publicUser(user) })
+  return response.json({ user: publicUser({ ...user, ...accountResult.rows[0] }) })
 }
 
 app.post('/api/auth/logout', async (request, response) => {
@@ -274,6 +465,280 @@ app.get('/api/auth/me', async (request, response) => {
   const user = await userFromRequest(request)
   response.json({ user: user ? publicUser(user) : null })
 })
+
+app.get('/api/billing/plans', async (request, response) => {
+  const priceIds = stripePriceIds()
+  const prices = {}
+  if (process.env.STRIPE_SECRET_KEY) {
+    await Promise.all(Object.keys(priceIds).map(async (planKey) => {
+      const price = await annualStripePrice(planKey)
+      prices[planKey] = {
+        amount: price.unit_amount,
+        currency: price.currency,
+        interval: price.recurring?.interval || null,
+        available: true,
+      }
+    }))
+  }
+  response.json({
+    plans: Object.entries(planDefinitions).map(([key, plan]) => ({
+      key,
+      name: plan.label,
+      projectLimit: plan.projectLimit,
+      seatLimit: plan.seatLimit,
+      price: prices[key] || null,
+      checkoutAvailable: Boolean(priceIds[key] && prices[key]?.available && process.env.APP_URL),
+    })),
+    freePaymentSetupAvailable: Boolean(process.env.STRIPE_SECRET_KEY && process.env.APP_URL),
+  })
+})
+
+app.post('/api/billing/free-project/setup', requireUser, requirePasswordChanged, async (request, response) => {
+  const account = await companyMembership(request.user.id)
+  if (!account || !canManageAccount({ accountId: account.accountId, role: account.role }, account.accountId)) {
+    return response.status(403).json({ error: 'Only the account moderator can set up billing' })
+  }
+  if (account.planKey !== 'free') return response.status(409).json({ error: 'This account already has a subscription plan' })
+  if (!process.env.APP_URL) return response.status(503).json({ error: 'Billing is not configured; set APP_URL and Stripe credentials' })
+  const fields = {
+    mode: 'setup',
+    'payment_method_types[0]': 'card',
+    client_reference_id: account.accountId,
+    success_url: `${process.env.APP_URL.replace(/\/$/, '')}/?payment_setup=complete`,
+    cancel_url: `${process.env.APP_URL.replace(/\/$/, '')}/?payment_setup=cancelled`,
+    'metadata[accountId]': account.accountId,
+    'setup_intent_data[metadata][accountId]': account.accountId,
+  }
+  if (account.stripeCustomerId) fields.customer = account.stripeCustomerId
+  else fields.customer_email = request.user.email
+  const checkout = await createBillingCheckout(account.accountId, 'setup', 'free', fields)
+  if (checkout.conflict) return response.status(409).json({ error: 'Another billing checkout is already in progress for this account' })
+  response.json({ url: checkout.url })
+})
+
+app.post('/api/billing/subscribe', requireUser, requirePasswordChanged, async (request, response) => {
+  const { planKey } = request.body || {}
+  if (!['single_user', 'team_10', 'unlimited'].includes(planKey)) return response.status(400).json({ error: 'Choose a supported subscription plan' })
+  const account = await companyMembership(request.user.id)
+  if (!account || !canManageAccount({ accountId: account.accountId, role: account.role }, account.accountId)) {
+    return response.status(403).json({ error: 'Only the account moderator can manage billing' })
+  }
+  if (account.subscriptionStatus === 'pending') return response.status(409).json({ error: 'Subscription checkout is awaiting Stripe confirmation' })
+  if (account.stripeSubscriptionId
+    && ['active', 'trialing', 'past_due', 'unpaid', 'incomplete'].includes(account.subscriptionStatus)
+    && Number(account.periodEnd) > Date.now()) {
+    return response.status(409).json({ error: 'An active subscription already exists. Use the billing portal to manage it.' })
+  }
+  if (!stripePriceIds()[planKey] || !process.env.APP_URL) return response.status(503).json({ error: 'This subscription plan is not configured for checkout' })
+  let price
+  try {
+    price = await annualStripePrice(planKey)
+  } catch (error) {
+    return response.status(503).json({ error: error.message })
+  }
+  if (!price) return response.status(503).json({ error: 'This subscription plan is not configured for checkout' })
+  const memberCount = await pool.query('SELECT COUNT(*)::integer AS count FROM account_members WHERE account_id = $1', [account.accountId])
+  if (memberCount.rows[0].count > planDefinitions[planKey].seatLimit) return response.status(409).json({ error: 'Remove company members before changing to a plan with fewer seats' })
+  const origin = process.env.APP_URL.replace(/\/$/, '')
+  const fields = {
+    mode: 'subscription',
+    'line_items[0][price]': price.id,
+    'line_items[0][quantity]': '1',
+    client_reference_id: account.accountId,
+    success_url: `${origin}/?subscription=complete`,
+    cancel_url: `${origin}/?subscription=cancelled`,
+    'metadata[accountId]': account.accountId,
+    'metadata[planKey]': planKey,
+    'subscription_data[metadata][accountId]': account.accountId,
+    'subscription_data[metadata][planKey]': planKey,
+  }
+  if (account.stripeCustomerId) fields.customer = account.stripeCustomerId
+  else fields.customer_email = request.user.email
+  const checkout = await createBillingCheckout(account.accountId, 'subscription', planKey, fields)
+  if (checkout.conflict) return response.status(409).json({ error: 'Another billing checkout is already in progress. Resume it or wait for it to expire.' })
+  response.json({ url: checkout.url })
+})
+
+app.post('/api/billing/portal', requireUser, requirePasswordChanged, requireModerator, async (request, response) => {
+  const account = await companyMembership(request.user.id)
+  if (!account?.stripeCustomerId) return response.status(409).json({ error: 'No Stripe customer is associated with this account yet' })
+  if (!process.env.APP_URL) return response.status(503).json({ error: 'Billing portal is not configured; set APP_URL' })
+  const session = await stripeRequest('billing_portal/sessions', {
+    customer: account.stripeCustomerId,
+    return_url: `${process.env.APP_URL.replace(/\/$/, '')}/`,
+  })
+  response.json({ url: session.url })
+})
+
+app.post('/api/billing/checkout/cancel', requireUser, requirePasswordChanged, requireModerator, async (request, response) => {
+  const account = await companyMembership(request.user.id)
+  const checkoutResult = await pool.query('SELECT * FROM billing_checkouts WHERE account_id = $1', [account.accountId])
+  const checkout = checkoutResult.rows[0]
+  if (!checkout) return response.sendStatus(204)
+  if (checkout.status === 'completed') return response.status(409).json({ error: 'Checkout completed; waiting for Stripe to confirm the account update' })
+  if (!checkout.stripe_session_id) return response.status(409).json({ error: 'Checkout is being created. Try again shortly.' })
+  await stripeRequest(
+    `checkout/sessions/${encodeURIComponent(checkout.stripe_session_id)}/expire`,
+    {},
+    'POST',
+    `planning-report-expire-${checkout.idempotency_key}`,
+  )
+  await pool.query('DELETE FROM billing_checkouts WHERE account_id = $1 AND idempotency_key = $2', [account.accountId, checkout.idempotency_key])
+  response.sendStatus(204)
+})
+
+app.post('/api/billing/webhook', async (request, response) => {
+  const secret = process.env.STRIPE_WEBHOOK_SECRET
+  if (!secret) return response.status(503).json({ error: 'Stripe webhooks are not configured' })
+  if (!verifyStripeSignature(request.rawBody, request.headers['stripe-signature'], secret)) {
+    return response.status(400).json({ error: 'Invalid Stripe webhook signature' })
+  }
+  let event
+  try {
+    event = JSON.parse(request.rawBody.toString('utf8'))
+  } catch {
+    return response.status(400).json({ error: 'Invalid webhook payload' })
+  }
+  if (typeof event.id !== 'string' || typeof event.type !== 'string' || !event.data?.object) {
+    return response.status(400).json({ error: 'Invalid Stripe event structure' })
+  }
+
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const inserted = await client.query(
+      'INSERT INTO stripe_events (event_id, processed_at) VALUES ($1, $2) ON CONFLICT (event_id) DO NOTHING RETURNING event_id',
+      [event.id, Date.now()],
+    )
+    if (!inserted.rowCount) {
+      await client.query('COMMIT')
+      return response.json({ received: true, duplicate: true })
+    }
+
+    const object = event.data.object
+    if (event.type === 'checkout.session.completed') {
+      const completedCheckout = await client.query(
+        `UPDATE billing_checkouts SET status = 'completed', stripe_session_id = COALESCE(stripe_session_id, $1)
+         WHERE account_id = $2 AND mode = $3 AND idempotency_key = $4 RETURNING plan_key`,
+        [object.id, object.client_reference_id, object.mode === 'setup' ? 'setup' : 'subscription', object.metadata?.checkoutKey],
+      )
+      if (completedCheckout.rowCount && object.mode === 'subscription') {
+        await client.query(
+          `UPDATE accounts SET plan_key = $1, subscription_status = 'pending'
+           WHERE id = $2 AND stripe_subscription_id IS NULL`,
+          [completedCheckout.rows[0].plan_key, object.client_reference_id],
+        )
+      }
+    }
+    if (event.type === 'checkout.session.completed' && object.mode === 'setup') {
+      const customerId = typeof object.customer === 'string' ? object.customer : object.customer?.id
+      if (customerId && object.client_reference_id) {
+        await client.query('UPDATE accounts SET stripe_customer_id = $1 WHERE id = $2', [customerId, object.client_reference_id])
+      }
+    }
+    if (event.type === 'setup_intent.succeeded' && object.status === 'succeeded' && object.payment_method) {
+      const accountId = object.metadata?.accountId
+      if (accountId) {
+        const customerId = typeof object.customer === 'string' ? object.customer : object.customer?.id
+        await client.query(
+          `UPDATE accounts SET free_payment_method_verified = TRUE,
+            stripe_payment_method_id = $1, stripe_customer_id = COALESCE($2, stripe_customer_id)
+           WHERE id = $3 AND plan_key = 'free'`,
+          [typeof object.payment_method === 'string' ? object.payment_method : object.payment_method.id, customerId || null, accountId],
+        )
+        await client.query(
+          "DELETE FROM billing_checkouts WHERE account_id = $1 AND mode = 'setup' AND idempotency_key = $2",
+          [accountId, object.metadata?.checkoutKey || ''],
+        )
+      }
+    }
+    if (event.type === 'checkout.session.expired') {
+      await client.query(
+        `DELETE FROM billing_checkouts WHERE account_id = $1 AND mode = $2 AND idempotency_key = $3`,
+        [object.client_reference_id, object.mode === 'setup' ? 'setup' : 'subscription', object.metadata?.checkoutKey],
+      )
+      if (object.mode === 'subscription') {
+        await client.query("UPDATE accounts SET subscription_status = 'inactive' WHERE id = $1 AND subscription_status = 'pending'", [object.client_reference_id])
+      }
+    }
+
+    let subscription = null
+    if (event.type.startsWith('customer.subscription.')) subscription = object
+    if (event.type === 'invoice.payment_failed' || event.type === 'invoice.paid') {
+      const invoiceSubscription = object.subscription || object.parent?.subscription_details?.subscription
+      const subscriptionId = typeof invoiceSubscription === 'string' ? invoiceSubscription : invoiceSubscription?.id
+      if (subscriptionId) subscription = await stripeRequest(`subscriptions/${encodeURIComponent(subscriptionId)}`, {}, 'GET')
+    }
+    if (subscription) {
+      const entitlement = subscriptionAccountUpdate(subscription)
+      if (entitlement) {
+        const eventCreatedAt = Number(event.created) * 1000
+        const updated = await client.query(
+          `UPDATE accounts SET plan_key = $1, subscription_status = $2, project_limit = $3,
+            seat_limit = $4, subscription_period_start = COALESCE($5, subscription_period_start),
+            subscription_period_end = COALESCE($6, subscription_period_end),
+            stripe_customer_id = COALESCE($7, stripe_customer_id),
+            stripe_subscription_id = $8, cancel_at_period_end = $9, subscription_event_created = $11
+           WHERE id = $10 AND (
+             (stripe_subscription_id = $8 AND COALESCE(subscription_event_created, 0) <= $11)
+             OR EXISTS (SELECT 1 FROM billing_checkouts WHERE account_id = $10
+               AND idempotency_key = $12 AND mode = 'subscription')
+           )`,
+          [entitlement.planKey, entitlement.status, entitlement.projectLimit, entitlement.seatLimit,
+            entitlement.periodStart || null, entitlement.periodEnd || null, entitlement.stripeCustomerId || null,
+            entitlement.stripeSubscriptionId, entitlement.cancelAtPeriodEnd, entitlement.accountId, eventCreatedAt,
+            subscription.metadata?.checkoutKey || ''],
+        )
+        if (updated.rowCount && subscription.metadata?.checkoutKey) {
+          await client.query(
+            'DELETE FROM billing_checkouts WHERE account_id = $1 AND idempotency_key = $2',
+            [entitlement.accountId, subscription.metadata.checkoutKey],
+          )
+        }
+      } else if (subscription.metadata?.accountId) {
+        const eventCreatedAt = Number(event.created) * 1000
+        await client.query(
+          `UPDATE accounts SET subscription_status = $1, subscription_event_created = $5
+           WHERE id = $2 AND (
+             (stripe_subscription_id = $3 AND COALESCE(subscription_event_created, 0) <= $5) OR EXISTS (
+             SELECT 1 FROM billing_checkouts WHERE account_id = $2
+               AND idempotency_key = $4 AND mode = 'subscription'
+           ))`,
+          [subscription.status === 'canceled' ? 'canceled' : 'unsupported',
+            subscription.metadata.accountId, subscription.id, subscription.metadata.checkoutKey || '', eventCreatedAt],
+        )
+      }
+    }
+    await client.query('COMMIT')
+    response.json({ received: true })
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
+})
+
+app.post('/api/enquiries', async (request, response) => {
+  const { name, email, company = '', details } = request.body || {}
+  if (typeof name !== 'string' || !name.trim() || name.length > 200
+    || typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) || email.length > 320
+    || typeof company !== 'string' || company.length > 200
+    || typeof details !== 'string' || !details.trim() || details.length > 5000) {
+    return response.status(400).json({ error: 'Provide your name, a valid email address, and enquiry details (up to 5,000 characters)' })
+  }
+  await pool.query(
+    'INSERT INTO quote_enquiries (id, name, email, company, details, created_at) VALUES ($1, $2, $3, $4, $5, $6)',
+    [id(), name.trim(), email.trim().toLowerCase(), company.trim(), details.trim(), Date.now()],
+  )
+  response.status(201).json({ received: true })
+})
+
+app.get('/api/admin/enquiries', requireUser, requireAdmin, async (request, response) => {
+  const result = await pool.query('SELECT id, name, email, company, details, created_at::double precision AS "createdAt" FROM quote_enquiries ORDER BY created_at DESC')
+  response.json({ enquiries: result.rows })
+})
+
 app.put('/api/auth/profile', requireUser, async (request, response) => {
   const name = typeof request.body?.name === 'string' ? request.body.name.trim() : ''
   if (!name) return response.status(400).json({ error: 'Name is required' })
@@ -318,37 +783,337 @@ app.post('/api/auth/change-password', requireUser, async (request, response) => 
 })
 
 app.get('/api/projects', requireUser, requirePasswordChanged, async (request, response) => {
-  const result = await pool.query('SELECT id, user_id AS "userId", name, report, current_step AS step, created_at::double precision AS "createdAt", updated_at::double precision AS "updatedAt" FROM projects WHERE user_id = $1 ORDER BY updated_at DESC', [request.user.id])
+  const result = await pool.query(
+    `SELECT id, user_id AS "userId", name, report, current_step AS step,
+      created_at::double precision AS "createdAt", updated_at::double precision AS "updatedAt"
+     FROM projects WHERE user_id = $1 OR ($2 = 'moderator' AND account_id = $3)
+     ORDER BY updated_at DESC`,
+    [request.user.id, request.user.accountRole, request.user.accountId],
+  )
   response.json({ projects: result.rows })
 })
 app.post('/api/projects', requireUser, requirePasswordChanged, async (request, response) => {
-  const project = { id: id(), userId: request.user.id, name: request.body.name || request.body.address || 'Untitled planning report', report: request.body.report || {}, step: Number.isInteger(request.body.step) && request.body.step >= 0 ? request.body.step : 0, createdAt: Date.now(), updatedAt: Date.now() }
-  await pool.query('INSERT INTO projects (id, user_id, name, report, current_step, created_at, updated_at) VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7)', [project.id, project.userId, project.name, JSON.stringify(project.report), project.step, project.createdAt, project.updatedAt])
-  response.status(201).json({ project })
+  if (!request.user.accountId) return response.status(403).json({ error: 'An account is required to create projects' })
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const accountResult = await client.query('SELECT * FROM accounts WHERE id = $1 FOR UPDATE', [request.user.accountId])
+    if (!accountResult.rowCount) {
+      await client.query('ROLLBACK')
+      return response.status(403).json({ error: 'Account not found' })
+    }
+    const account = accountResult.rows[0]
+    const memberCountResult = await client.query('SELECT COUNT(*)::integer AS count FROM account_members WHERE account_id = $1', [account.id])
+    if (memberCountResult.rows[0].count > account.seat_limit) {
+      await client.query('ROLLBACK')
+      return response.status(403).json({ error: 'This account has more users than its current seat allowance. Ask the moderator to update seats.' })
+    }
+    const usageResult = await client.query(
+      `SELECT COUNT(*)::integer AS count FROM project_usage
+       WHERE account_id = $1 AND ($2 = 'free' OR created_at >= $3)
+         AND ($2 = 'free' OR created_at < $4)`,
+      [account.id, account.plan_key, account.subscription_period_start || 0, account.subscription_period_end || 0],
+    )
+    if (!canCreateProject(account, usageResult.rows[0].count)) {
+      await client.query('ROLLBACK')
+      return response.status(403).json({
+        error: account.plan_key === 'free' && !account.free_payment_method_verified
+          ? 'Add a valid payment method to unlock your one free project'
+          : 'This account has reached its project allowance or its subscription is inactive',
+      })
+    }
+    const createdAt = Date.now()
+    const project = {
+      id: id(), userId: request.user.id, name: request.body.name || request.body.address || 'Untitled planning report',
+      report: request.body.report || {}, step: Number.isInteger(request.body.step) && request.body.step >= 0 ? request.body.step : 0,
+      createdAt, updatedAt: createdAt,
+    }
+    await client.query(
+      'INSERT INTO projects (id, user_id, account_id, name, report, current_step, created_at, updated_at) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8)',
+      [project.id, project.userId, account.id, project.name, JSON.stringify(project.report), project.step, createdAt, createdAt],
+    )
+    await client.query('INSERT INTO project_usage (project_id, account_id, created_at) VALUES ($1, $2, $3)', [project.id, account.id, createdAt])
+    await client.query('COMMIT')
+    response.status(201).json({ project })
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
 })
 app.put('/api/projects/:projectId', requireUser, requirePasswordChanged, async (request, response) => {
   const updatedAt = Date.now()
   const result = await pool.query(
-    'UPDATE projects SET report = COALESCE($1::jsonb, report), name = COALESCE($2, name), current_step = COALESCE($3, current_step), updated_at = $4 WHERE id = $5 AND user_id = $6 RETURNING id, user_id AS "userId", name, report, current_step AS step, created_at::double precision AS "createdAt", updated_at::double precision AS "updatedAt"',
-    [request.body.report ? JSON.stringify(request.body.report) : null, request.body.name || null, Number.isInteger(request.body.step) && request.body.step >= 0 ? request.body.step : null, updatedAt, request.params.projectId, request.user.id],
+    `UPDATE projects SET report = COALESCE($1::jsonb, report), name = COALESCE($2, name),
+      current_step = COALESCE($3, current_step), updated_at = $4
+     WHERE id = $5 AND account_id = $6 AND (user_id = $7 OR $8 = 'moderator')
+     RETURNING id, user_id AS "userId", name, report, current_step AS step,
+       created_at::double precision AS "createdAt", updated_at::double precision AS "updatedAt"`,
+    [request.body.report ? JSON.stringify(request.body.report) : null, request.body.name || null, Number.isInteger(request.body.step) && request.body.step >= 0 ? request.body.step : null, updatedAt, request.params.projectId, request.user.accountId, request.user.id, request.user.accountRole],
   )
   if (!result.rowCount) return response.status(404).json({ error: 'Project not found' })
   response.json({ project: result.rows[0] })
 })
 app.delete('/api/projects/:projectId', requireUser, requirePasswordChanged, async (request, response) => {
-  const result = await pool.query('DELETE FROM projects WHERE id = $1 AND user_id = $2', [request.params.projectId, request.user.id])
+  const result = await pool.query(
+    `DELETE FROM projects WHERE id = $1 AND account_id = $2 AND (user_id = $3 OR $4 = 'moderator')`,
+    [request.params.projectId, request.user.accountId, request.user.id, request.user.accountRole],
+  )
   if (!result.rowCount) return response.status(404).json({ error: 'Project not found' })
   response.sendStatus(204)
+})
+
+function requireCompanyPlan(request, response, next) {
+  if (!['team_10', 'unlimited', 'custom'].includes(request.membership.planKey)) {
+    return response.status(403).json({ error: 'A multi-user company subscription is required' })
+  }
+  next()
+}
+
+app.get('/api/company', requireUser, requirePasswordChanged, requireModerator, requireCompanyPlan, async (request, response) => {
+  const [membersResult, projectsResult] = await Promise.all([
+    pool.query(
+      `SELECT users.id, users.name, users.email, account_members.role, account_members.joined_at::double precision AS "joinedAt"
+       FROM account_members JOIN users ON users.id = account_members.user_id
+       WHERE account_members.account_id = $1 ORDER BY account_members.joined_at`,
+      [request.membership.accountId],
+    ),
+    pool.query(
+      `SELECT projects.id, projects.user_id AS "userId", projects.name, projects.current_step AS step,
+        projects.created_at::double precision AS "createdAt", projects.updated_at::double precision AS "updatedAt",
+        users.name AS "userName", users.email AS "userEmail"
+       FROM projects JOIN users ON users.id = projects.user_id
+       WHERE projects.account_id = $1 ORDER BY projects.updated_at DESC`,
+      [request.membership.accountId],
+    ),
+  ])
+  response.json({
+    account: {
+      accountId: request.membership.accountId,
+      planKey: request.membership.planKey,
+      subscriptionStatus: request.membership.subscriptionStatus,
+      seatLimit: request.membership.seatLimit,
+      periodEnd: request.membership.periodEnd,
+      companyName: request.membership.companyName,
+      companyAddress: request.membership.companyAddress,
+      templateUpdatedAt: request.membership.templateUpdatedAt,
+    },
+    members: membersResult.rows,
+    projects: projectsResult.rows,
+  })
+})
+
+app.put('/api/company', requireUser, requirePasswordChanged, requireModerator, requireCompanyPlan, async (request, response) => {
+  const companyName = typeof request.body?.companyName === 'string' ? request.body.companyName.trim() : ''
+  const companyAddress = typeof request.body?.companyAddress === 'string' ? request.body.companyAddress.trim() : ''
+  if (!companyName || companyName.length > 200 || companyAddress.length > 1000) {
+    return response.status(400).json({ error: 'Company name is required and must be 200 characters or fewer; address must be 1,000 characters or fewer' })
+  }
+  await pool.query('UPDATE accounts SET company_name = $1, company_address = $2 WHERE id = $3', [companyName, companyAddress, request.membership.accountId])
+  response.json({ companyName, companyAddress })
+})
+
+app.post('/api/company/invitations', requireUser, requirePasswordChanged, requireModerator, requireCompanyPlan, async (request, response) => {
+  const email = typeof request.body?.email === 'string' ? request.body.email.trim().toLowerCase() : ''
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return response.status(400).json({ error: 'Enter a valid user email address' })
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const accountResult = await client.query('SELECT * FROM accounts WHERE id = $1 FOR UPDATE', [request.membership.accountId])
+    const account = accountResult.rows[0]
+    if (!account || !['active', 'trialing'].includes(account.subscription_status) || Number(account.subscription_period_end) <= Date.now()) {
+      await client.query('ROLLBACK')
+      return response.status(403).json({ error: 'An active subscription is required to allocate seats' })
+    }
+    const allocationCount = await client.query(
+      `SELECT (SELECT COUNT(*) FROM account_members WHERE account_id = $1)
+        + (SELECT COUNT(*) FROM account_invitations WHERE account_id = $1 AND expires_at > $2) AS count`,
+      [account.id, Date.now()],
+    )
+    if (Number(allocationCount.rows[0].count) >= account.seat_limit) {
+      await client.query('ROLLBACK')
+      return response.status(409).json({ error: 'All subscription seats are currently allocated' })
+    }
+    const token = crypto.randomBytes(32).toString('base64url')
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex')
+    const now = Date.now()
+    await client.query(
+      `INSERT INTO account_invitations (token_hash, account_id, email, created_by, expires_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (account_id, email) DO UPDATE SET token_hash = EXCLUDED.token_hash,
+         created_by = EXCLUDED.created_by, expires_at = EXCLUDED.expires_at, created_at = EXCLUDED.created_at`,
+      [tokenHash, account.id, email, request.user.id, now + 7 * 24 * 60 * 60 * 1000, now],
+    )
+    await client.query('COMMIT')
+    response.status(201).json({ invitationToken: token, email, expiresAt: now + 7 * 24 * 60 * 60 * 1000 })
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
+})
+
+app.post('/api/company/invitations/accept', requireUser, requirePasswordChanged, async (request, response) => {
+  const token = typeof request.body?.token === 'string' ? request.body.token : ''
+  if (token.length < 40 || token.length > 100) return response.status(400).json({ error: 'Enter a valid company invitation link' })
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex')
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const invitationResult = await client.query(
+      `SELECT account_invitations.account_id AS "accountId", account_invitations.email,
+        account_invitations.expires_at AS "expiresAt", accounts.owner_user_id AS "ownerUserId",
+        accounts.subscription_status AS "subscriptionStatus", accounts.subscription_period_end AS "periodEnd"
+       FROM account_invitations JOIN accounts ON accounts.id = account_invitations.account_id
+       WHERE account_invitations.token_hash = $1 FOR UPDATE OF account_invitations, accounts`,
+      [tokenHash],
+    )
+    const invitation = invitationResult.rows[0]
+    if (!invitation || invitation.email !== request.user.email || Number(invitation.expiresAt) <= Date.now()) {
+      await client.query('ROLLBACK')
+      return response.status(403).json({ error: 'This invitation is invalid, expired, or was sent to a different email address' })
+    }
+    if (!['active', 'trialing'].includes(invitation.subscriptionStatus) || Number(invitation.periodEnd) <= Date.now()) {
+      await client.query('ROLLBACK')
+      return response.status(403).json({ error: 'The company subscription is not active' })
+    }
+    const seatCount = await client.query('SELECT COUNT(*)::integer AS count FROM account_members WHERE account_id = $1', [invitation.accountId])
+    const seatLimit = await client.query('SELECT seat_limit FROM accounts WHERE id = $1', [invitation.accountId])
+    if (seatCount.rows[0].count >= seatLimit.rows[0].seat_limit) {
+      await client.query('ROLLBACK')
+      return response.status(409).json({ error: 'The company no longer has an available seat' })
+    }
+    const current = await client.query(
+      `SELECT account_members.account_id AS "accountId", accounts.owner_user_id AS "ownerUserId",
+        accounts.plan_key AS "planKey", accounts.subscription_status AS "subscriptionStatus"
+       FROM account_members JOIN accounts ON accounts.id = account_members.account_id
+       WHERE account_members.user_id = $1 FOR UPDATE OF account_members, accounts`,
+      [request.user.id],
+    )
+    if (!current.rowCount || current.rows[0].ownerUserId !== request.user.id
+      || current.rows[0].planKey !== 'free'
+      || ['active', 'trialing'].includes(current.rows[0].subscriptionStatus)
+      || current.rows[0].accountId === invitation.accountId) {
+      await client.query('ROLLBACK')
+      return response.status(409).json({ error: 'Only an uncommitted personal free account can accept a company invitation' })
+    }
+    await client.query('UPDATE project_usage SET account_id = $1 WHERE account_id = $2 AND project_id IN (SELECT id FROM projects WHERE user_id = $3)', [invitation.accountId, current.rows[0].accountId, request.user.id])
+    await client.query('UPDATE projects SET account_id = $1 WHERE user_id = $2 AND account_id = $3', [invitation.accountId, request.user.id, current.rows[0].accountId])
+    await client.query("UPDATE account_members SET account_id = $1, role = 'member', joined_at = $2 WHERE user_id = $3", [invitation.accountId, Date.now(), request.user.id])
+    await client.query('DELETE FROM accounts WHERE id = $1', [current.rows[0].accountId])
+    await client.query('DELETE FROM account_invitations WHERE token_hash = $1', [tokenHash])
+    await client.query('COMMIT')
+    response.json({ joined: true })
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
+})
+
+app.delete('/api/company/members/:userId', requireUser, requirePasswordChanged, requireModerator, requireCompanyPlan, async (request, response) => {
+  if (request.params.userId === request.membership.ownerUserId) return response.status(400).json({ error: 'The company moderator cannot be removed' })
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    await client.query('SELECT id FROM accounts WHERE id = $1 FOR UPDATE', [request.membership.accountId])
+    const removed = await client.query(
+      'DELETE FROM account_members WHERE user_id = $1 AND account_id = $2 RETURNING user_id',
+      [request.params.userId, request.membership.accountId],
+    )
+    if (!removed.rowCount) {
+      await client.query('ROLLBACK')
+      return response.status(404).json({ error: 'Company member not found' })
+    }
+    const personalAccountId = id()
+    const user = await client.query('SELECT name FROM users WHERE id = $1', [request.params.userId])
+    await client.query(
+      `INSERT INTO accounts (id, owner_user_id, company_name) VALUES ($1, $2, $3)`,
+      [personalAccountId, request.params.userId, user.rows[0].name],
+    )
+    await client.query(
+      `INSERT INTO account_members (user_id, account_id, role, joined_at)
+       VALUES ($1, $2, 'moderator', $3)`,
+      [request.params.userId, personalAccountId, Date.now()],
+    )
+    await client.query('UPDATE project_usage SET account_id = $1 WHERE account_id = $2 AND project_id IN (SELECT id FROM projects WHERE user_id = $3)', [personalAccountId, request.membership.accountId, request.params.userId])
+    await client.query('UPDATE projects SET account_id = $1 WHERE user_id = $2 AND account_id = $3', [personalAccountId, request.params.userId, request.membership.accountId])
+    await client.query('COMMIT')
+    response.sendStatus(204)
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally {
+    client.release()
+  }
+})
+
+app.put(
+  '/api/company/template',
+  requireUser,
+  requirePasswordChanged,
+  requireModerator,
+  requireCompanyPlan,
+  express.raw({ type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', limit: '10mb' }),
+  async (request, response) => {
+    if (!Buffer.isBuffer(request.body) || !request.body.length) return response.status(400).json({ error: 'Upload a non-empty Word .docx template' })
+    try {
+      const archive = new PizZip(request.body)
+      if (!archive.file('[Content_Types].xml') || !archive.file('word/document.xml')) return response.status(400).json({ error: 'The file is not a valid Word document template' })
+    } catch {
+      return response.status(400).json({ error: 'The file is not a valid Word document template' })
+    }
+    const updatedAt = Date.now()
+    await pool.query('UPDATE accounts SET company_template = $1, company_template_updated_at = $2 WHERE id = $3', [request.body, updatedAt, request.membership.accountId])
+    response.json({ updatedAt })
+  },
+)
+
+app.get('/api/company/template/download', requireUser, requirePasswordChanged, requireModerator, requireCompanyPlan, async (request, response) => {
+  const result = await pool.query('SELECT company_template FROM accounts WHERE id = $1', [request.membership.accountId])
+  if (!result.rows[0]?.company_template) return response.status(404).json({ error: 'No company template has been uploaded' })
+  response.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+  response.setHeader('Content-Disposition', 'attachment; filename="company-planning-report-template.docx"')
+  response.send(result.rows[0].company_template)
 })
 
 app.get('/api/admin/users', requireUser, requireAdmin, async (request, response) => {
   const result = await pool.query(
     `SELECT users.id, users.name, users.email, users.role, users.created_at::double precision AS "createdAt",
-      COUNT(projects.id)::integer AS "projectCount"
+      COUNT(DISTINCT projects.id)::integer AS "projectCount", accounts.id AS "accountId",
+      accounts.plan_key AS "planKey", accounts.subscription_status AS "subscriptionStatus",
+      accounts.project_limit AS "projectLimit", accounts.seat_limit AS "seatLimit",
+      accounts.subscription_period_end::double precision AS "periodEnd"
      FROM users LEFT JOIN projects ON projects.user_id = users.id
-     GROUP BY users.id ORDER BY users.created_at DESC`,
+     LEFT JOIN account_members ON account_members.user_id = users.id
+     LEFT JOIN accounts ON accounts.id = account_members.account_id
+     GROUP BY users.id, accounts.id ORDER BY users.created_at DESC`,
   )
   response.json({ users: result.rows })
+})
+app.put('/api/admin/accounts/:accountId/custom-entitlements', requireUser, requireAdmin, async (request, response) => {
+  const { seatLimit, projectLimit, subscriptionStatus, periodEnd } = request.body || {}
+  const end = periodEnd === null ? null : Number(periodEnd)
+  if (!Number.isInteger(seatLimit) || seatLimit < 1 || seatLimit > 10000
+    || !Number.isInteger(projectLimit) || projectLimit < 0 || projectLimit > 1000000
+    || !['active', 'inactive', 'canceled'].includes(subscriptionStatus)
+    || (end !== null && (!Number.isFinite(end) || end <= 0))
+    || (subscriptionStatus === 'active' && (!end || end <= Date.now()))) {
+    return response.status(400).json({ error: 'Provide valid custom seat/project limits and an active entitlement expiry in the future' })
+  }
+  const updated = await pool.query(
+    `UPDATE accounts SET plan_key = 'custom', seat_limit = $1, project_limit = $2,
+      subscription_status = $3, subscription_period_start = $4, subscription_period_end = $5
+     WHERE id = $6 RETURNING id AS "accountId", seat_limit AS "seatLimit",
+       project_limit AS "projectLimit", subscription_status AS "subscriptionStatus",
+       subscription_period_end::double precision AS "periodEnd"`,
+    [seatLimit, projectLimit, subscriptionStatus, Date.now(), end, request.params.accountId],
+  )
+  if (!updated.rowCount) return response.status(404).json({ error: 'Account not found' })
+  response.json({ account: updated.rows[0] })
 })
 app.put('/api/admin/users/:userId/role', requireUser, requireAdmin, async (request, response) => {
   const { role } = request.body || {}
@@ -397,6 +1162,25 @@ app.delete('/api/admin/users/:userId', requireUser, requireAdmin, async (request
       if (admins.rows[0].count <= 1) {
         await client.query('ROLLBACK')
         return response.status(409).json({ error: 'The last administrator cannot be deleted' })
+      }
+    }
+    const ownedAccount = await client.query(
+      `SELECT accounts.id, accounts.stripe_subscription_id, accounts.subscription_status
+       FROM account_members JOIN accounts ON accounts.id = account_members.account_id
+       WHERE account_members.user_id = $1 AND account_members.role = 'moderator'
+       FOR UPDATE OF accounts`,
+      [request.params.userId],
+    )
+    if (ownedAccount.rowCount) {
+      const account = ownedAccount.rows[0]
+      const members = await client.query('SELECT COUNT(*)::integer AS count FROM account_members WHERE account_id = $1', [account.id])
+      if (members.rows[0].count > 1) {
+        await client.query('ROLLBACK')
+        return response.status(409).json({ error: 'Remove company members before deleting its moderator account' })
+      }
+      if (account.stripe_subscription_id && ['active', 'trialing', 'past_due', 'unpaid'].includes(account.subscription_status)) {
+        await client.query('ROLLBACK')
+        return response.status(409).json({ error: 'Cancel the Stripe subscription before deleting its account' })
       }
     }
     await client.query('DELETE FROM users WHERE id = $1', [request.params.userId])
@@ -737,10 +1521,13 @@ function documentData(report) {
   return data
 }
 
-app.post('/api/report/document', async (request, response) => {
+app.post('/api/report/document', requireUser, requirePasswordChanged, async (request, response) => {
   try {
-    const templateResult = await pool.query('SELECT value FROM app_settings WHERE key = $1', ['document_template'])
-    if (!templateResult.rowCount) return response.status(503).json({ error: 'No Word template is configured. An administrator can upload one in the admin panel.' })
+    const companyTemplate = await pool.query('SELECT company_template FROM accounts WHERE id = $1', [request.user.accountId])
+    const templateResult = companyTemplate.rows[0]?.company_template
+      ? { rows: [{ value: companyTemplate.rows[0].company_template }], rowCount: 1 }
+      : await pool.query('SELECT value FROM app_settings WHERE key = $1', ['document_template'])
+    if (!templateResult.rowCount) return response.status(503).json({ error: 'No Word template is configured. An administrator can upload the default template.' })
     const report = request.body || {}
     const images = report.images || {}
     const data = documentData(report)

@@ -5,6 +5,7 @@ import { persistReportImages } from '../shared/report-images.js'
 import { nameInitials } from '../shared/account.js'
 import { normalizeParkingArrangement, parkingArrangementOptions } from '../shared/parking-arrangements.js'
 import AdminPanel, { PasswordChangePanel } from './AdminPanel.tsx'
+import CompanyPanel from './CompanyPanel.tsx'
 import './App.css'
 
 type ClauseCheck = { compliant: boolean; appealRights?: boolean; notes: string }
@@ -58,7 +59,13 @@ type Report = {
 }
 
 type Project = { id: string; name: string; report: Report; step: number; updatedAt: number }
-type AppUser = { id: string; name: string; email: string; role: 'admin' | 'user'; mustChangePassword: boolean }
+type AppUser = {
+  id: string; name: string; email: string; role: 'admin' | 'user'; mustChangePassword: boolean
+  accountId: string; planKey: string; subscriptionStatus: string; projectLimit: number | null
+  seatLimit: number; periodStart: number | null; periodEnd: number | null
+  freePaymentMethodVerified: boolean; periodProjectCount: number; accountRole: 'moderator' | 'member'
+  canCreateProject: boolean
+}
 
 const blankReport: Report = { address: '', zone: '', zoneDescription: '', overlays: '', lga: '', dwellings: '2', storeys: '2', parking: 'Onsite parking', parkingOther: '', existing: 'Single storey dwelling', siteArea: '', frontage: '', frontageStreet: '', summary: '', coverImage: '', siteCoverage: '', permeable: '', gardenArea: '', gardenRequirement: '', canopy: '', maxHeight: '', ordinance: '', images: { satellite: '', satelliteBoundary: '', zoning: '', overlays: [] }, openSpace: [], carParking: 'Each dwelling has provided the required carparking space under this clause.  No visitor parking is required to be provided on site, and consequently, none has.', existingTrees: [], existingTreesNone: false, canopyTreesResponse: '', streetSetback: { compliant: true, distance: '', hasSecondaryFrontage: false, secondaryDistance: '', notes: 'Front setback compliant with planning controls.' }, buildingHeightClause: { compliant: true, maxHeight: '', notes: 'Maximum height is below the requirement of the zoning.' }, sideRearSetbacks: { compliant: true, method: 'B2-3.1', boundaries: [], notes: '' }, wallsOnBoundary: { compliant: true, none: false, count: '', walls: [], notes: 'Total wall on boundary length is within the allowable distance.' }, siteCoverageClause: { compliant: true, notes: 'Site coverage within the allowable requirements.' }, accessClause: { compliant: true, proposedWidth: '', treeEncroachmentPct: '', notes: 'Crossover width within the allowable requirement achieved.' }, treeCanopyClause: { compliant: true, count: '', notes: 'Tree canopy requirements achieved. Relevant diagramming on TP5.' }, frontFenceClause: { compliant: true, notes: 'The maximum height of the front fence is: 0.9m.' }, dwellingDiversityClause: { compliant: true, notes: 'Not applicable as less than 10 dwellings.' }, parkingLocationClause: { compliant: true, notes: 'All windows within accessways achieve 1m where sills are 1.5m.' }, streetIntegration: { compliant: true, proposedServicesWidth: '', notes: 'All dwellings provided with habitable rooms at either ground or first floor.' }, entryClause: { compliant: true, notes: 'All entry porches covered by 1.2 x 1.2 (1.44m2) canopy.' }, privateOpenSpaceClause: { compliant: true, notes: 'All dwellings supplied with minimum 25m2 S.P.O.S.' }, solarAccessOpenSpaceClause: { compliant: true, notes: 'All dwellings achieve required setbacks to achieve solar requirements to S.P.O.S.' }, functionalLayoutClause: { compliant: true, notes: 'All minimum room dimensions and areas achieved.' }, roomDepthClause: { compliant: true, notes: 'All dwellings provide dual aspect to all Living / kitchen / dining areas.' }, daylightNewWindowsClause: { compliant: true, notes: 'All new habitable room windows are provided with 3m2 clear to sky.' }, naturalVentilationClause: { compliant: true, notes: 'Relevant diagramming on TP5.' }, storageClause: { compliant: true, notes: '6m³ storage provided to all dwellings.' }, accessibilityClause: { compliant: true, notes: 'Not applicable to this application.' }, daylightExistingWindowsClause: { compliant: true, notes: 'All existing habitable room windows have been provided with 3m2 clear to sky as required.' }, northFacingWindowsClause: { compliant: true, notes: 'All north facing windows are setback appropriately from the proposal via compliant dimensions.' }, overshadowingSosClause: { compliant: true, notes: 'All shadowing calculated on TP6 - TP9. This is assessed as compliant.' }, overlookingClause: { compliant: true, notes: 'Overlooking arc annotated on plans. All relevant floor levels have been dimensioned. Screening has been annotated where required.' }, internalViewsClause: { compliant: true, notes: 'Proposal does not propose overlooking internally.' }, stormwaterManagement: { compliant: true, rainwaterTank: false, rainwaterTankSize: '', permeablePaving: false, rainGardens: false, reuseSanitary: false, reuseLaundry: false, reuseGarden: false, notes: '' }, overshadowingSolarClause: { compliant: true, notes: 'Neighbouring solar facilities are sited appropriate distance from boundary. No shadowing occurs over facilities.' }, rooftopSolarClause: { compliant: true, notes: 'Refer to dedicated area on page no. TP4 for further details.' }, solarProtectionClause: { compliant: true, notes: 'Fixed shading devices have been annotated, dimensioned and tagged on plans and shown on elevations.' }, wasteRecyclingClause: { compliant: true, notes: 'Refer to dedicated area on page no. TP5 for further details.' }, noiseImpactsClause: { compliant: true, notes: 'All mechanical plant equipment and storage have been located away from habitable windows. All have been screened in their respective yards away from public using fencing.' }, energyEfficiencyClause: { compliant: true, notes: 'Not applicable to this application.' } }
 const steps = ['Project address', 'Zone & overlays', 'Development', 'Existing site', 'Site area', 'Frontage', 'Frontage street', 'Aerial context', 'Zoning map', 'Overlay maps', 'Site coverage', 'Permeable area', 'Garden area', 'Canopy area', 'Development summary', 'Private open space', 'Zone standards', 'Garden requirement', 'Car parking 52.06', 'Canopy trees 52.37', 'B2-1 Street setback', 'B2-2 Building height', 'B2-3 Side & rear setbacks', 'B2-4 Walls on boundaries', 'B2-5 Site coverage', 'B2-6 Access', 'B2-7 Tree canopy', 'B2-8 Front fence', 'B2-9 Dwelling diversity', 'B3-2 Parking location', 'B3-3 Street integration', 'B3-4 Entry', 'B3-5 Private open space', 'B3-6 Solar access to open space', 'B3-7 Functional layout', 'B3-8 Room depth', 'B3-9 Daylight to new windows', 'B3-10 Natural ventilation', 'B3-11 Storage', 'B3-12 Accessibility', 'B4-1 Daylight to existing windows', 'B4-2 Existing north-facing windows', 'B4-3 Overshadowing secluded open space', 'B4-4 Overlooking', 'B4-5 Internal views', 'B5-1 Permeability & stormwater management', 'B5-2 Overshadowing domestic solar', 'B5-3 Rooftop solar energy generation', 'B5-4 Solar protection to new north-facing windows', 'B5-5 Waste & recycling', 'B5-6 Noise impacts', 'B5-7 Energy efficiency', 'Cover image']
@@ -123,7 +130,7 @@ function parkingArrangementsFor(report: Pick<Report, 'dwellings' | 'parking' | '
 }
 
 function App() {
-  const [view, setView] = useState<'home' | 'wizard' | 'report' | 'admin'>('home')
+  const [view, setView] = useState<'home' | 'wizard' | 'report' | 'admin' | 'company'>('home')
   const [step, setStep] = useState(0)
   const [report, setReport] = useState<Report>(() => {
     const merged = withAppealRights({ ...blankReport, images: { ...blankReport.images } })
@@ -146,6 +153,7 @@ function App() {
   const [saved, setSaved] = useState(false)
   const [saveError, setSaveError] = useState('')
   const [projectsError, setProjectsError] = useState('')
+  const [billingMessage, setBillingMessage] = useState('')
   const [exporting, setExporting] = useState(false)
   const [projects, setProjects] = useState<Project[]>([])
 
@@ -154,6 +162,54 @@ function App() {
     localStorage.removeItem('planning-report')
     localStorage.removeItem('planning-report-step')
     api('/api/auth/me').then((result) => setUser(result.user)).catch(() => undefined)
+  }, [])
+  useEffect(() => {
+    const query = new URLSearchParams(window.location.search)
+    const cancelled = query.has('payment_setup') && query.get('payment_setup') === 'cancelled'
+      || query.has('subscription') && query.get('subscription') === 'cancelled'
+    const success = query.has('payment_setup') && query.get('payment_setup') === 'complete'
+      ? 'free' : query.has('subscription') && query.get('subscription') === 'complete' ? 'subscription' : null
+    if (cancelled) {
+      query.delete('payment_setup')
+      query.delete('subscription')
+      window.history.replaceState({}, '', `${window.location.pathname}${query.size ? `?${query}` : ''}${window.location.hash}`)
+      api('/api/billing/checkout/cancel', { method: 'POST' })
+        .then(() => setBillingMessage('Checkout canceled. No subscription was started.'))
+        .catch((error) => setBillingMessage(error instanceof Error ? error.message : 'Checkout cancellation is still being confirmed'))
+      return
+    }
+    if (!success) return
+    query.delete('payment_setup')
+    query.delete('subscription')
+    window.history.replaceState({}, '', `${window.location.pathname}${query.size ? `?${query}` : ''}${window.location.hash}`)
+    let active = true
+    const confirmBilling = async () => {
+      for (let attempt = 0; attempt < 8 && active; attempt += 1) {
+        try {
+          const result = await api('/api/auth/me')
+          if (!active) return
+          setUser(result.user)
+          if (success === 'free' && result.user?.freePaymentMethodVerified) {
+            setBillingMessage('Payment method verified. You can now create your free project.')
+            return
+          }
+          if (success === 'subscription' && ['active', 'trialing'].includes(result.user?.subscriptionStatus)) {
+            setBillingMessage('Subscription active. Your project allowance is ready.')
+            return
+          }
+          if (attempt === 0) {
+            setBillingMessage(success === 'free' ? 'Payment method setup received. Confirming your free project access…' : 'Subscription checkout complete. Confirming your account access…')
+          }
+        } catch {
+          if (active) setBillingMessage('Billing confirmation is pending. Refresh this page in a moment.')
+          return
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1500))
+      }
+      if (active) setBillingMessage('Billing confirmation is pending. Refresh this page in a moment.')
+    }
+    void confirmBilling()
+    return () => { active = false }
   }, [])
   useEffect(() => {
     if (!user) return
@@ -187,6 +243,7 @@ function App() {
           : await api('/api/projects', { method: 'POST', body: JSON.stringify({ name: persistentReport.address, report: persistentReport, step }) })
         setProjectId(result.project.id)
         setProjects((current) => [result.project, ...current.filter((project) => project.id !== result.project.id)])
+        api('/api/auth/me').then((result) => setUser(result.user)).catch(() => undefined)
         setSaved(true)
         setTimeout(() => setSaved(false), 1800)
         return true
@@ -220,7 +277,46 @@ function App() {
       setAuthOpen(true)
       return
     }
+    if (!user.canCreateProject) {
+      setProjectsError('Choose a subscription or add a payment method for your one free project before starting.')
+      return
+    }
     beginProject()
+  }
+  const startFreeSetup = async () => {
+    try {
+      const result = await api('/api/billing/free-project/setup', { method: 'POST' })
+      window.location.assign(result.url)
+    } catch (error) {
+      setProjectsError(error instanceof Error ? error.message : 'Unable to start secure payment-method setup')
+    }
+  }
+  const subscribe = async (planKey: string) => {
+    if (!user) {
+      setAuthMode('register')
+      setAuthOpen(true)
+      return
+    }
+    try {
+      const result = await api('/api/billing/subscribe', { method: 'POST', body: JSON.stringify({ planKey }) })
+      window.location.assign(result.url)
+    } catch (error) {
+      setProjectsError(error instanceof Error ? error.message : 'Unable to start subscription checkout')
+    }
+  }
+  const acceptCompanyInvitation = async (token: string) => {
+    try {
+      await api('/api/company/invitations/accept', { method: 'POST', body: JSON.stringify({ token }) })
+      const result = await api('/api/auth/me')
+      setUser(result.user)
+      setProjectsError('')
+      setBillingMessage('You joined the company account. Its moderator can now see your company projects.')
+      const query = new URLSearchParams(window.location.search)
+      query.delete('company_invite')
+      window.history.replaceState({}, '', `${window.location.pathname}${query.size ? `?${query}` : ''}${window.location.hash}`)
+    } catch (error) {
+      setProjectsError(error instanceof Error ? error.message : 'Unable to accept company invitation')
+    }
   }
   const openProject = (project: Project) => { setReport(withAppealRights({ ...blankReport, ...project.report, maxHeight: project.report.maxHeight || 'None specified.' })); setProjectId(project.id); setSaved(false); setSaveError(''); setView('wizard'); goToStep(Number.isInteger(project.step) ? project.step : 0) }
   const deleteProject = async (id: string) => {
@@ -248,9 +344,11 @@ function App() {
     setProjectsError('')
     setProjects([])
     setAuthOpen(false)
-    if (createAfterAuth) {
+    if (createAfterAuth && result.user.canCreateProject) {
       setCreateAfterAuth(false)
       beginProject()
+    } else if (createAfterAuth) {
+      setCreateAfterAuth(false)
     }
   }
   const printReport = () => {
@@ -278,7 +376,7 @@ function App() {
       const toDataUrl = async (source: string) => { if (!source || !source.startsWith('blob:')) return source; const blob = await (await fetch(source)).blob(); return await new Promise<string>((resolve) => { const reader = new FileReader(); reader.onload = () => resolve(reader.result as string); reader.readAsDataURL(blob) }) }
       const images = { satellite: await toDataUrl(report.images.satellite), satelliteBoundary: report.images.satelliteBoundary, zoning: await toDataUrl(report.images.zoning), overlays: [] as string[] }
       for (const overlay of report.images.overlays) images.overlays.push(await toDataUrl(overlay))
-      const response = await fetch(apiUrl('/api/report/document'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...report, coverImage: await toDataUrl(report.coverImage), images }) })
+      const response = await fetch(apiUrl('/api/report/document'), { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...report, coverImage: await toDataUrl(report.coverImage), images }) })
       if (!response.ok) { const payload = await response.json().catch(() => null); throw new Error([payload?.error, payload?.detail].filter(Boolean).join(': ') || 'Document export failed') }
       const url = URL.createObjectURL(await response.blob())
       const link = document.createElement('a')
@@ -294,24 +392,145 @@ function App() {
   }
   if (view === 'report' && !user?.mustChangePassword) return <ReportView report={report} title={title} standard={standard} gardenRequirement={gardenRequirement} gardenAchieved={gardenAchieved} gardenClause={gardenClause} exporting={exporting} onExportWord={exportWord} onPrintReport={printReport} onBack={() => setView('wizard')} />
   return <div className="app-shell">
-    <header className="topbar"><button className="brand" onClick={() => setView('home')}><span className="brand-mark">◒</span><span>PLAN / VIC</span></button><div className="top-actions"><span className={`saved-note ${saveError ? 'save-error' : ''}`}>{saveError || (saved ? 'Saved to account' : 'Victoria planning workspace')}</span>{user ? <>{user.role === 'admin' && <button className="auth-link" onClick={() => setView('admin')}>Admin panel</button>}<div className="profile-menu"><button className="avatar" aria-haspopup="menu" aria-expanded={profileMenuOpen} title={`${user.name} account menu`} onClick={() => setProfileMenuOpen((open) => !open)}>{nameInitials(user.name)}</button>{profileMenuOpen && <div className="profile-dropdown" role="menu"><div className="profile-dropdown-user"><strong>{user.name}</strong><span>{user.email}</span></div><button role="menuitem" onClick={() => { setProfileMenuOpen(false); setProfileOpen(true) }}>Profile</button><button role="menuitem" onClick={() => api('/api/auth/logout', { method: 'POST' }).then(() => { setProfileMenuOpen(false); setUser(null); setProjects([]); setProjectId(null); setSaved(false); setSaveError(''); setReport(withAppealRights({ ...blankReport, images: { ...blankReport.images }, maxHeight: 'None specified.' })); setView('home') }).catch((error) => setSaveError(`Sign out failed: ${error instanceof Error ? error.message : 'Request failed'}`))}>Log out</button></div>}</div></> : <><button className="auth-link" onClick={() => { setAuthMode('login'); setAuthOpen(true) }}>Sign in</button><button className="auth-cta" onClick={() => { setAuthMode('register'); setAuthOpen(true) }}>Sign up</button></>}</div></header>
+    <header className="topbar"><button className="brand" onClick={() => setView('home')}><span className="brand-mark">◒</span><span>PLAN / VIC</span></button><div className="top-actions"><span className={`saved-note ${saveError ? 'save-error' : ''}`}>{saveError || (saved ? 'Saved to account' : 'Victoria planning workspace')}</span>{user ? <>{user.accountRole === 'moderator' && ['team_10', 'unlimited', 'custom'].includes(user.planKey) && <button className="auth-link" onClick={() => setView('company')}>Company account</button>}{user.role === 'admin' && <button className="auth-link" onClick={() => setView('admin')}>Admin panel</button>}<div className="profile-menu"><button className="avatar" aria-haspopup="menu" aria-expanded={profileMenuOpen} title={`${user.name} account menu`} onClick={() => setProfileMenuOpen((open) => !open)}>{nameInitials(user.name)}</button>{profileMenuOpen && <div className="profile-dropdown" role="menu"><div className="profile-dropdown-user"><strong>{user.name}</strong><span>{user.email}</span></div><button role="menuitem" onClick={() => { setProfileMenuOpen(false); setProfileOpen(true) }}>Profile</button><button role="menuitem" onClick={() => api('/api/auth/logout', { method: 'POST' }).then(() => { setProfileMenuOpen(false); setUser(null); setProjects([]); setProjectId(null); setSaved(false); setSaveError(''); setReport(withAppealRights({ ...blankReport, images: { ...blankReport.images }, maxHeight: 'None specified.' })); setView('home') }).catch((error) => setSaveError(`Sign out failed: ${error instanceof Error ? error.message : 'Request failed'}`))}>Log out</button></div>}</div></> : <><button className="auth-link" onClick={() => { setAuthMode('login'); setAuthOpen(true) }}>Sign in</button><button className="auth-cta" onClick={() => { setAuthMode('register'); setAuthOpen(true) }}>Sign up</button></>}</div></header>
     {user?.mustChangePassword
-      ? <PasswordChangePanel onChanged={(updatedUser) => { setUser(updatedUser); setView('home') }} />
+      ? <PasswordChangePanel onChanged={(updatedUser) => { setUser((current) => current ? { ...current, ...updatedUser } : current); setView('home') }} />
       : view === 'admin' && user?.role === 'admin'
         ? <AdminPanel currentUserId={user.id} onBack={() => setView('home')} />
+        : view === 'company' && user?.accountRole === 'moderator'
+          ? <CompanyPanel onBack={() => setView('home')} />
         : view === 'wizard'
           ? <Wizard step={step} setStep={goToStep} report={report} update={update} save={save} saving={saving} saved={saved} lookupState={lookupState} setLookupState={setLookupState} onComplete={async () => { if (await save()) setView('report') }} onCancel={() => setView('home')} standard={standard} dwellings={dwellings} gardenRequirement={gardenRequirement} gardenAchieved={gardenAchieved} gardenClause={gardenClause} />
-          : <Home onStart={start} onLogin={() => { setAuthMode('login'); setCreateAfterAuth(false); setAuthOpen(true) }} user={user} projects={projects} projectsError={projectsError} onOpenProject={openProject} onDeleteProject={deleteProject} />}
+          : <Home onStart={start} onFreeSetup={startFreeSetup} onSubscribe={subscribe} onAcceptInvite={acceptCompanyInvitation} onLogin={() => { setAuthMode('login'); setCreateAfterAuth(false); setAuthOpen(true) }} onRegister={() => { setAuthMode('register'); setCreateAfterAuth(false); setAuthOpen(true) }} user={user} projects={projects} projectsError={projectsError} billingMessage={billingMessage} onOpenProject={openProject} onDeleteProject={deleteProject} />}
     {authOpen && <AuthPanel mode={authMode} setMode={setAuthMode} onClose={() => { setAuthOpen(false); setCreateAfterAuth(false) }} onSubmit={authenticate} />}
     {profileOpen && user && <ProfilePanel user={user} onClose={() => setProfileOpen(false)} onUpdated={(updatedUser) => { setUser(updatedUser); setProfileOpen(false) }} />}
   </div>
 }
 
-function Home({ onStart, onLogin, user, projects, projectsError, onOpenProject, onDeleteProject }: { onStart: () => void; onLogin: () => void; user: { id: string; name: string; email: string } | null; projects: Project[]; projectsError: string; onOpenProject: (project: Project) => void; onDeleteProject: (id: string) => void }) {
+function Home({ onStart, onFreeSetup, onSubscribe, onAcceptInvite, onLogin, onRegister, user, projects, projectsError, billingMessage, onOpenProject, onDeleteProject }: {
+  onStart: () => void
+  onFreeSetup: () => void
+  onSubscribe: (planKey: string) => void
+  onAcceptInvite: (token: string) => void
+  onLogin: () => void
+  onRegister: () => void
+  user: AppUser | null
+  projects: Project[]
+  projectsError: string
+  billingMessage: string
+  onOpenProject: (project: Project) => void
+  onDeleteProject: (id: string) => void
+}) {
+  const [enquiryOpen, setEnquiryOpen] = useState(false)
+  const inviteToken = new URLSearchParams(window.location.search).get('company_invite')
   const cards = user
     ? projects.map((project) => ({ key: project.id, name: project.name || 'Untitled planning report', detail: `Saved project · Updated ${new Date(project.updatedAt).toLocaleDateString('en-AU')}`, onOpen: () => onOpenProject(project), onDelete: () => onDeleteProject(project.id) }))
     : []
-  return <main className="home"><section className="hero"><div className="eyebrow">VICTORIA / RESIDENTIAL DEVELOPMENT</div><h1>Planning reports,<br /><em>made legible.</em></h1><p>Build a clear, evidence-led town planning report from site facts to final schedule in one guided workspace.</p><div className="hero-actions"><button className="primary" onClick={onStart}>Create project <span>↗</span></button>{user ? <span className="account-status">Signed in as {user.name}</span> : <button className="text-button" onClick={onLogin}>Sign in to manage projects <span>→</span></button>}</div></section><section className="project-area"><div className="section-heading"><div><span className="eyebrow">YOUR WORKSPACE</span><h2>Recent projects</h2></div><span className="project-count">{String(cards.length).padStart(2, '0')} / {String(cards.length).padStart(2, '0')}</span></div>{projectsError && <p className="auth-error">{projectsError}</p>}{cards.length ? cards.map((card) => <ProjectCard key={card.key} name={card.name} detail={card.detail} onOpen={card.onOpen} onDelete={card.onDelete} />) : <article className="project-card" onClick={onStart}><div className="project-icon">⌂</div><div className="project-info"><h3>{user ? 'Start your first project' : 'Sign in to view your projects'}</h3><p>{user ? 'A guided 19-step workflow for your next application' : 'Projects are saved to your account, not on this device.'}</p></div><span className="project-arrow">→</span></article>}<div className="workspace-foot"><span>Vicmap connected</span><span className="dot"></span><span>Projects saved to your account</span><a href="#documentation">Read documentation ↗</a></div></section></main>
+  return <main className="home">
+    <section className="hero">
+      <div className="eyebrow">VICTORIA / RESIDENTIAL DEVELOPMENT</div>
+      <h1>Planning reports,<br /><em>made legible.</em></h1>
+      <p>Build a clear, evidence-led town planning report from site facts to final schedule in one guided workspace.</p>
+      <div className="hero-actions">
+        {!user && <button className="primary" onClick={onRegister}>Get started free <span>↗</span></button>}
+        {user?.canCreateProject && <button className="primary" onClick={onStart}>{user.planKey === 'free' ? 'Create your free project' : 'Create project'} <span>↗</span></button>}
+        {user && !user.canCreateProject && user.planKey === 'free' && !user.freePaymentMethodVerified && <button className="primary" onClick={onFreeSetup}>Add payment method &amp; get one free project <span>↗</span></button>}
+        {user && !user.canCreateProject && user.planKey === 'free' && user.freePaymentMethodVerified && <span className="account-status">Your one free project has been used. Choose a subscription for more.</span>}
+        {user && <span className="account-status">Signed in as {user.name}</span>}
+        {!user && <button className="text-button" onClick={onLogin}>Already have an account? Sign in <span>→</span></button>}
+      </div>
+      {user && <div className="account-paths">
+        <div><strong>One free project</strong><span>Add a payment method securely with Stripe. No charge is made for setup.</span><button className="text-button" disabled={user.freePaymentMethodVerified && !user.canCreateProject} onClick={user.freePaymentMethodVerified ? onStart : onFreeSetup}>{user.freePaymentMethodVerified ? (user.canCreateProject ? 'Create free project →' : 'Free project used') : 'Set up payment method →'}</button></div>
+        <div><strong>Subscribe</strong><span>Choose an annual plan for a larger project allowance or company seats.</span><a className="text-button" href="#pricing">Compare plans →</a></div>
+      </div>}
+      {billingMessage && <p className="billing-message" role="status">{billingMessage}</p>}
+    </section>
+    {inviteToken && <section className="company-invite-prompt">
+      <div><span className="eyebrow">COMPANY INVITATION</span><h2>Join a company workspace?</h2><p>{user ? `Accept the invitation while signed in as ${user.email}.` : 'Sign in or create an account with the email address this invitation was sent to.'}</p></div>
+      {user ? <button className="primary" onClick={() => onAcceptInvite(inviteToken)}>Accept company invitation</button> : <button className="primary" onClick={onLogin}>Sign in to accept</button>}
+    </section>}
+    <section className="project-area">
+      <div className="section-heading"><div><span className="eyebrow">YOUR WORKSPACE</span><h2>Recent projects</h2></div><span className="project-count">{String(cards.length).padStart(2, '0')}</span></div>
+      {projectsError && <p className="auth-error" role="alert">{projectsError}</p>}
+      {cards.length ? cards.map((card) => <ProjectCard key={card.key} name={card.name} detail={card.detail} onOpen={card.onOpen} onDelete={card.onDelete} />) : <article className="project-card"><div className="project-icon">⌂</div><div className="project-info"><h3>{user ? 'No saved projects yet' : 'Sign in to view your projects'}</h3><p>{user ? 'Use your free project or subscription allowance to begin.' : 'Projects are saved to your account, not on this device.'}</p></div></article>}
+      <div className="workspace-foot"><span>Vicmap connected</span><span className="dot"></span><span>Projects saved to your account</span><a href="#pricing">View plans ↗</a></div>
+    </section>
+    <PricingSection user={user} onSubscribe={onSubscribe} onEnquiry={() => setEnquiryOpen(true)} />
+    {enquiryOpen && <EnquiryPanel onClose={() => setEnquiryOpen(false)} />}
+  </main>
+}
+
+type PublicPlan = { key: string; name: string; projectLimit: number | null; seatLimit: number | null; price: { amount: number | null; currency: string; interval: string | null } | null; checkoutAvailable: boolean }
+
+function PricingSection({ user, onSubscribe, onEnquiry }: { user: AppUser | null; onSubscribe: (planKey: string) => void; onEnquiry: () => void }) {
+  const [plans, setPlans] = useState<PublicPlan[]>([])
+  const [error, setError] = useState('')
+  useEffect(() => {
+    api('/api/billing/plans').then((result) => setPlans(result.plans)).catch((loadError) => setError(loadError instanceof Error ? loadError.message : 'Unable to load subscription plans'))
+  }, [])
+  const descriptions: Record<string, string> = {
+    single_user: 'For an individual planning professional.',
+    team_10: 'Shared company workspace for a team of up to 10 users.',
+    unlimited: 'Unlimited projects. MCP integration may be included as the product evolves.',
+    custom: 'Limits and terms tailored to your organisation.',
+  }
+  return <section className="pricing-section" id="pricing">
+    <div className="section-heading"><div><span className="eyebrow">PLANS &amp; PRICING</span><h2>Choose the right workspace.</h2></div></div>
+    <p className="pricing-intro">The free project is available once per account after securely adding a payment method. Subscription limits renew with each annual billing period. Your card is entered and managed by Stripe; PLAN / VIC never receives raw card details.</p>
+    {error && <p className="auth-error" role="alert">{error}</p>}
+    <div className="pricing-grid">{plans.map((plan) => {
+      const price = plan.price?.amount != null
+        ? new Intl.NumberFormat(undefined, { style: 'currency', currency: plan.price.currency.toUpperCase() }).format(plan.price.amount / 100)
+        : plan.key === 'custom' ? 'Quote based on your needs' : 'Price configured at checkout'
+      const isCustom = plan.key === 'custom'
+      return <article className={`pricing-card ${isCustom ? 'custom-plan' : ''}`} key={plan.key}>
+        <div className="eyebrow">{plan.name.toUpperCase()}</div>
+        <h3>{plan.projectLimit === null ? 'Unlimited projects' : `Up to ${plan.projectLimit} projects / year`}</h3>
+        <p>{descriptions[plan.key]}</p>
+        <strong className="plan-price">{price}{plan.price?.interval ? <small> / {plan.price.interval}</small> : null}</strong>
+        {plan.seatLimit && plan.seatLimit > 1 && <span className="plan-seats">Up to {plan.seatLimit} users</span>}
+        {isCustom
+          ? <button className="secondary" onClick={onEnquiry}>Request a custom quote</button>
+          : <button className="primary" disabled={!plan.checkoutAvailable} onClick={() => onSubscribe(plan.key)}>{plan.checkoutAvailable ? (user ? 'Subscribe' : 'Sign up to subscribe') : 'Checkout not configured'}</button>}
+      </article>
+    })}</div>
+  </section>
+}
+
+function EnquiryPanel({ onClose }: { onClose: () => void }) {
+  const [fields, setFields] = useState({ name: '', email: '', company: '', details: '' })
+  const [error, setError] = useState('')
+  const [sent, setSent] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      await api('/api/enquiries', { method: 'POST', body: JSON.stringify(fields) })
+      setSent(true)
+    } catch (submissionError) {
+      setError(submissionError instanceof Error ? submissionError.message : 'Unable to send enquiry')
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
+    <form className="auth-panel" onSubmit={submit}>
+      <button type="button" className="modal-close" onClick={onClose}>×</button>
+      <div className="eyebrow">CUSTOM SUBSCRIPTION</div>
+      <h2>{sent ? 'Enquiry received.' : 'Let’s talk.'}</h2>
+      {sent ? <><p>Your request is saved for the PLAN / VIC administrator, who can follow up with a tailored quote.</p><button type="button" className="primary" onClick={onClose}>Close</button></> : <>
+        <p>Tell us about your organisation, seat needs, and expected project volume. No payment is taken by this enquiry.</p>
+        <Field label="Name" value={fields.name} onChange={(value: string) => setFields({ ...fields, name: value })} placeholder="Your name" />
+        <Field label="Email" value={fields.email} onChange={(value: string) => setFields({ ...fields, email: value })} placeholder="you@example.com" type="email" />
+        <Field label="Company" value={fields.company} onChange={(value: string) => setFields({ ...fields, company: value })} placeholder="Organisation name" />
+        <label className="field"><span>What do you need?</span><textarea rows={5} maxLength={5000} required value={fields.details} onChange={(event) => setFields({ ...fields, details: event.target.value })} /></label>
+        {error && <p className="auth-error" role="alert">{error}</p>}
+        <button className="primary auth-submit" disabled={busy}>{busy ? 'Sending…' : 'Send quote enquiry'} <span>→</span></button>
+      </>}
+    </form>
+  </div>
 }
 
 function ProjectCard({ name, detail, onOpen, onDelete }: { name: string; detail: string; onOpen: () => void; onDelete: () => void }) {
@@ -565,7 +784,7 @@ function ProfilePanel({ user, onClose, onUpdated }: { user: AppUser; onClose: ()
 function AuthPanel({ mode, setMode, onClose, onSubmit }: { mode: 'login' | 'register'; setMode: (mode: 'login' | 'register') => void; onClose: () => void; onSubmit: (mode: 'login' | 'register', fields: { name: string; email: string; password: string }) => Promise<void> }) {
   const [fields, setFields] = useState({ name: '', email: '', password: '' }); const [error, setError] = useState(''); const [busy, setBusy] = useState(false)
   const submit = async (event: FormEvent) => { event.preventDefault(); setBusy(true); setError(''); try { await onSubmit(mode, fields) } catch (submissionError) { setError(submissionError instanceof Error ? submissionError.message : 'Unable to authenticate') } finally { setBusy(false) } }
-  return <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}><form className="auth-panel" onSubmit={submit}><button type="button" className="modal-close" onClick={onClose}>×</button><div className="eyebrow">PLAN / VIC ACCOUNT</div><h2>{mode === 'login' ? 'Welcome back.' : 'Create your account.'}</h2><p>{mode === 'login' ? 'Sign in to sync projects across devices.' : 'Keep your planning drafts safe and accessible.'}</p>{mode === 'register' && <Field label="Name" value={fields.name} onChange={(value: string) => setFields({ ...fields, name: value })} placeholder="John Doe" />}{<Field label="Email" value={fields.email} onChange={(value: string) => setFields({ ...fields, email: value })} placeholder="you@example.com" type="email" />}<Field label="Password" value={fields.password} onChange={(value: string) => setFields({ ...fields, password: value })} placeholder="At least 8 characters" type="password" />{error && <p className="auth-error">{error}</p>}<button className="primary auth-submit" disabled={busy}>{busy ? 'Working…' : mode === 'login' ? 'Sign in' : 'Create account'} <span>→</span></button><button type="button" className="text-button auth-switch" onClick={() => setMode(mode === 'login' ? 'register' : 'login')}>{mode === 'login' ? 'Create an account' : 'Already have an account'} <span>→</span></button></form></div>
+  return <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && onClose()}><form className="auth-panel" onSubmit={submit}><button type="button" className="modal-close" onClick={onClose}>×</button><div className="eyebrow">PLAN / VIC ACCOUNT</div><h2>{mode === 'login' ? 'Welcome back.' : 'Create your account.'}</h2><p>{mode === 'login' ? 'Sign in to manage your projects and subscription.' : 'Register, then choose a subscription or add a payment method for one free project. Stripe handles card setup; no charge is made for setup.'}</p>{mode === 'register' && <Field label="Name" value={fields.name} onChange={(value: string) => setFields({ ...fields, name: value })} placeholder="John Doe" />}{<Field label="Email" value={fields.email} onChange={(value: string) => setFields({ ...fields, email: value })} placeholder="you@example.com" type="email" />}<Field label="Password" value={fields.password} onChange={(value: string) => setFields({ ...fields, password: value })} placeholder="At least 8 characters" type="password" />{error && <p className="auth-error">{error}</p>}<button className="primary auth-submit" disabled={busy}>{busy ? 'Working…' : mode === 'login' ? 'Sign in' : 'Create account'} <span>→</span></button><button type="button" className="text-button auth-switch" onClick={() => setMode(mode === 'login' ? 'register' : 'login')}>{mode === 'login' ? 'Create an account' : 'Already have an account'} <span>→</span></button></form></div>
 }
 
 function ReportView({ report, title, standard, gardenRequirement, gardenAchieved, gardenClause, exporting, onExportWord, onPrintReport, onBack }: any) { const summary = report.summary || buildDevelopmentSummary(report); return <main className="report"><div className="report-head"><button className="back-link" onClick={onBack}>← Edit report</button><div className="report-actions"><button className="secondary" onClick={onExportWord} disabled={exporting}>{exporting ? 'Exporting…' : 'Word document'}</button><button className="secondary" onClick={onPrintReport}>Print / PDF</button></div></div><div className="report-title"><div className="eyebrow">TOWN PLANNING REPORT / DRAFT</div><h1>{title}</h1><p>Prepared for residential development assessment · Victoria</p></div><div className="report-grid"><section><h2>Project overview</h2><dl><dt>Address</dt><dd>{report.address || 'Not provided'}</dd><dt>Zone</dt><dd>{report.zone} · {report.zoneDescription}</dd><dt>Overlay(s)</dt><dd>{report.overlays || 'None identified'}</dd><dt>Local government</dt><dd>{report.lga || 'Not provided'}</dd></dl><h2>Development summary</h2><p className="body-copy">{summary}</p><h2>Site metrics</h2><div className="metrics"><Metric label="Site area" value={report.siteArea} /><Metric label="Frontage" value={report.frontage} suffix="m" /><Metric label="Site coverage" value={report.siteCoverage} /><Metric label="Garden area" value={report.gardenArea} /></div></section><aside><div className="report-note"><span className="eyebrow">GARDEN AREA</span><strong>{gardenAchieved || '—'}%</strong><p>{gardenRequirement ? `Minimum ${gardenRequirement}% required under Clause ${gardenClause}.` : 'Minimum requirement to be confirmed.'}</p></div><div className="report-note dark"><span className="eyebrow">ZONE STANDARDS</span><pre>{standard}</pre></div></aside></div><footer>PLAN / VIC · Working draft · {new Date().toLocaleDateString('en-AU')}</footer></main> }

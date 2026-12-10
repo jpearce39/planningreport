@@ -7,7 +7,15 @@ type AdminUser = {
   role: 'admin' | 'user'
   createdAt: number
   projectCount: number
+  accountId: string
+  planKey: string
+  subscriptionStatus: string
+  projectLimit: number | null
+  seatLimit: number
+  periodEnd: number | null
 }
+
+type QuoteEnquiry = { id: string; name: string; email: string; company: string; details: string; createdAt: number }
 
 type AdminProject = {
   id: string
@@ -39,6 +47,7 @@ function formatDate(timestamp: number | null) {
 
 export default function AdminPanel({ currentUserId, onBack }: { currentUserId: string; onBack: () => void }) {
   const [users, setUsers] = useState<AdminUser[]>([])
+  const [enquiries, setEnquiries] = useState<QuoteEnquiry[]>([])
   const [projects, setProjects] = useState<AdminProject[]>([])
   const [template, setTemplate] = useState<{ available: boolean; updatedAt: number | null }>({ available: false, updatedAt: null })
   const [editor, setEditor] = useState<ProjectEditor | null>(null)
@@ -53,11 +62,13 @@ export default function AdminPanel({ currentUserId, onBack }: { currentUserId: s
       adminApi<{ users: AdminUser[] }>('/api/admin/users'),
       adminApi<{ projects: AdminProject[] }>('/api/admin/projects'),
       adminApi<{ available: boolean; updatedAt: number | null }>('/api/admin/template'),
-    ]).then(([userResult, projectResult, templateResult]) => {
+      adminApi<{ enquiries: QuoteEnquiry[] }>('/api/admin/enquiries'),
+    ]).then(([userResult, projectResult, templateResult, enquiryResult]) => {
       if (!active) return
       setUsers(userResult.users)
       setProjects(projectResult.projects)
       setTemplate(templateResult)
+      setEnquiries(enquiryResult.enquiries)
     }).catch((loadError) => {
       if (active) setError(loadError instanceof Error ? loadError.message : 'Unable to load admin data')
     })
@@ -82,6 +93,27 @@ export default function AdminPanel({ currentUserId, onBack }: { currentUserId: s
     setUsers((current) => current.map((user) => user.id === userId ? { ...user, role: result.user.role } : user))
     setMessage(`Updated ${result.user.email} to ${role}.`)
   })
+
+  const manageCustomEntitlements = (user: AdminUser) => {
+    const seatLimit = Number(window.prompt('Custom seat limit', String(user.seatLimit || 1)))
+    if (!Number.isInteger(seatLimit) || seatLimit < 1) return
+    const projectLimit = Number(window.prompt('Project allowance for each subscription period', String(user.projectLimit ?? 100)))
+    if (!Number.isInteger(projectLimit) || projectLimit < 0) return
+    const defaultExpiry = user.periodEnd ? new Date(user.periodEnd).toISOString().slice(0, 10) : new Date(Date.now() + 365 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
+    const expiry = window.prompt('Custom entitlement expiry date (YYYY-MM-DD)', defaultExpiry)
+    if (!expiry || !/^\d{4}-\d{2}-\d{2}$/.test(expiry)) return
+    const status = window.prompt('Entitlement status: active, inactive, or canceled', user.subscriptionStatus || 'active')
+    if (!status || !['active', 'inactive', 'canceled'].includes(status)) return
+    void perform(async () => {
+      const periodEnd = new Date(`${expiry}T23:59:59.999Z`).getTime()
+      const result = await adminApi<{ account: AdminUser & { accountId: string } }>(`/api/admin/accounts/${user.accountId}/custom-entitlements`, {
+        method: 'PUT',
+        body: JSON.stringify({ seatLimit, projectLimit, subscriptionStatus: status, periodEnd }),
+      })
+      setUsers((current) => current.map((entry) => entry.accountId === user.accountId ? { ...entry, ...result.account, planKey: 'custom' } : entry))
+      setMessage(`Updated custom limits for ${user.email}.`)
+    })
+  }
 
   const resetPassword = (user: AdminUser) => {
     if (!window.confirm(`Reset the password for ${user.email}? Their current sessions will be signed out.`)) return
@@ -196,18 +228,29 @@ export default function AdminPanel({ currentUserId, onBack }: { currentUserId: s
     <section className="admin-section">
       <div className="admin-section-heading"><div><div className="eyebrow">ACCOUNTS</div><h2>User management</h2></div></div>
       <div className="admin-table-wrap"><table className="admin-table">
-        <thead><tr><th>User</th><th>Projects</th><th>Created</th><th>Role</th><th>Actions</th></tr></thead>
+        <thead><tr><th>User</th><th>Projects</th><th>Created</th><th>Subscription</th><th>Entitlement ends</th><th>Role</th><th>Actions</th></tr></thead>
         <tbody>{users.map((user) => <tr key={user.id}>
           <td><strong>{user.name}</strong><span>{user.email}</span></td>
           <td>{user.projectCount}</td>
           <td>{formatDate(user.createdAt)}</td>
+          <td><strong>{user.planKey?.replaceAll('_', ' ') || 'Free'}</strong><span>{user.subscriptionStatus || 'inactive'} · {user.projectLimit === null ? 'unlimited' : `${user.projectLimit} projects`} / {user.seatLimit || 1} seats</span></td>
+          <td>{formatDate(user.periodEnd)}</td>
           <td><select value={user.role} disabled={busy || user.id === currentUserId} aria-label={`Role for ${user.email}`} onChange={(event) => changeRole(user.id, event.target.value as AdminUser['role'])}><option value="user">User</option><option value="admin">Admin</option></select></td>
           <td className="admin-actions">
+            <button className="admin-action" disabled={busy} onClick={() => manageCustomEntitlements(user)}>Custom limits</button>
             <button className="admin-action" disabled={busy || user.id === currentUserId} onClick={() => resetPassword(user)}>Reset password</button>
             <button className="admin-action danger" disabled={busy || user.id === currentUserId} onClick={() => deleteUser(user)}>Delete account</button>
           </td>
         </tr>)}</tbody>
       </table></div>
+    </section>
+
+    <section className="admin-section">
+      <div className="admin-section-heading"><div><div className="eyebrow">CUSTOM QUOTES</div><h2>Enquiries</h2><p>New custom quote requests are stored here for administrator follow-up.</p></div></div>
+      {enquiries.length ? <div className="admin-table-wrap"><table className="admin-table">
+        <thead><tr><th>Contact</th><th>Company</th><th>Details</th><th>Received</th></tr></thead>
+        <tbody>{enquiries.map((enquiry) => <tr key={enquiry.id}><td><strong>{enquiry.name}</strong><span>{enquiry.email}</span></td><td>{enquiry.company || '—'}</td><td className="enquiry-details">{enquiry.details}</td><td>{formatDate(enquiry.createdAt)}</td></tr>)}</tbody>
+      </table></div> : <p className="admin-empty">No custom quote enquiries.</p>}
     </section>
 
     <section className="admin-section">
@@ -226,11 +269,11 @@ export default function AdminPanel({ currentUserId, onBack }: { currentUserId: s
     </section>
 
     <section className="admin-section template-section">
-      <div><div className="eyebrow">DOCUMENT GENERATION</div><h2>Word template</h2><p>{template.available ? `Current template · Last replaced ${formatDate(template.updatedAt)}` : 'No template has been uploaded yet.'}</p></div>
+      <div><div className="eyebrow">DOCUMENT GENERATION</div><h2>Default Word template</h2><p>{template.available ? `Default for new users and companies without their own template · Last replaced ${formatDate(template.updatedAt)}` : 'No default template has been uploaded yet.'}</p></div>
       <div className="template-actions">
         <label className="secondary template-upload">Replace template<input type="file" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" disabled={busy} onChange={(event) => { uploadTemplate(event.target.files?.[0]); event.currentTarget.value = '' }} /></label>
         {template.available && <button className="secondary" disabled={busy} onClick={downloadTemplate}>Download current template</button>}
-        <span>Word .docx, maximum 10 MB. The new template applies to all future report exports.</span>
+        <span>Word .docx, maximum 10 MB. Company-specific templates take precedence for those accounts.</span>
       </div>
     </section>
 

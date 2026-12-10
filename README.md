@@ -85,12 +85,33 @@ Registration never grants administrator rights based on an email address. To boo
 
 Administrators can open **Admin panel** to assign or remove administrator roles, view and edit all projects, delete projects and accounts, reset another user's password, and replace or download the Word template. A reset invalidates that user's active sessions and displays a randomly generated temporary password once; deliver it to the user securely. They must set a new password at their next login. The last administrator cannot be demoted or deleted, and administrators cannot delete their own account.
 
+## Billing, project limits, and company accounts
+
+The application uses Stripe Checkout and Stripe Billing Portal through server-to-server HTTPS requests; browser-submitted card data is never accepted or stored. Before enabling billing, create three active Stripe recurring Prices billed yearly and configure:
+
+- `STRIPE_SECRET_KEY` — secret Stripe API key; keep it in the hosting provider's secret/environment settings.
+- `STRIPE_WEBHOOK_SECRET` — signing secret for the webhook endpoint below.
+- `STRIPE_PRICE_SINGLE_USER`, `STRIPE_PRICE_10_USERS`, and `STRIPE_PRICE_UNLIMITED` — the matching annual Price IDs.
+- `APP_URL` — the canonical frontend origin used for Checkout return URLs and invitation links.
+
+Configure Stripe to send `checkout.session.completed`, `checkout.session.expired`, `setup_intent.succeeded`, `customer.subscription.created`, `customer.subscription.updated`, `customer.subscription.deleted`, `customer.subscription.paused`, `invoice.payment_failed`, and `invoice.paid` to `POST /api/billing/webhook`. The API verifies Stripe's timestamped signature against the raw request body, records processed event IDs for retry idempotency, and only updates entitlements from verified events. Checkout creation is also idempotent per account and pending session. A free-project Checkout Session uses Stripe setup mode: it sets up a card without charging for that project. The project endpoint requires the verified `setup_intent.succeeded` event before allowing the one free project.
+
+Annual project allowances are counted within the active Stripe subscription period: 100 for Single User, 300 shared by a 10-user company, and unlimited for Unlimited. Deleted projects do not restore an allowance slot. Failed, inactive, canceled, or expired subscriptions cannot create projects; a subscription scheduled to cancel remains eligible only while Stripe reports it active and its current period has not ended. Public plan amounts come from the configured Stripe Prices; no amounts are hard-coded. Checkout is disabled when the Stripe configuration is incomplete or a configured Price is not active and annual.
+
+Accounts have explicit billing and membership records, separate from the existing administrator role. Company moderators can update company details and templates, manage a subscription, allocate seats, and view/edit company projects. Seat invitations are single-use, expire after seven days, and must be accepted by a signed-in user whose email matches the invitation. There is no email delivery integration yet, so the moderator must share the generated invite link with the colleague. Company templates override the default administrator-managed Word template only for that company. The Unlimited plan currently has one seat; MCP integration is not implemented. Custom quote requests appear in the administrator panel, where an administrator can manually set custom seat/project limits and expiry.
+
+For the Stripe Billing Portal, enable the customer portal in the Stripe dashboard. For a local frontend, set `APP_URL` to its origin (for example `http://localhost:5173`). Do not put secret keys in source control. Legacy users receive an inactive free account during migration; existing projects are retained and counted in its free-project usage history. No automatic data deletion or retention schedule is configured.
+
 Available routes:
 
 - `POST /api/auth/register`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`
 - `POST /api/auth/change-password`
 - `GET /api/projects`, `POST /api/projects`, `PUT /api/projects/:projectId`, `DELETE /api/projects/:projectId`
+- `GET /api/billing/plans`, `POST /api/billing/free-project/setup`, `POST /api/billing/subscribe`, `POST /api/billing/portal`, `POST /api/billing/webhook`
+- `POST /api/enquiries`
+- Company moderator: `GET /api/company`, `PUT /api/company`, `POST /api/company/invitations`, `POST /api/company/invitations/accept`, `DELETE /api/company/members/:userId`, `PUT /api/company/template`, `GET /api/company/template/download`
 - Admin-only: `GET /api/admin/users`, `PUT /api/admin/users/:userId/role`, `DELETE /api/admin/users/:userId`, `POST /api/admin/users/:userId/reset-password`
+- Admin-only: `GET /api/admin/enquiries`, `PUT /api/admin/accounts/:accountId/custom-entitlements`
 - Admin-only: `GET /api/admin/projects`, `GET /api/admin/projects/:projectId`, `PUT /api/admin/projects/:projectId`, `DELETE /api/admin/projects/:projectId`
 - Admin-only: `GET /api/admin/template`, `GET /api/admin/template/download`, `PUT /api/admin/template` (Word `.docx`, maximum 10 MB)
 - `GET /api/vicmap/lookup?address=...`
