@@ -10,6 +10,7 @@ import { appealRightsLabel, complianceLabel } from './document-compliance.js'
 import { buildParkingData } from './parking-data.js'
 import { buildDevelopmentDescription } from './development-description.js'
 import { buildSideRearSetbackData } from './side-rear-setback-data.js'
+import { buildWallsOnBoundaryData } from './walls-on-boundary-data.js'
 import { buildDevelopmentSummary } from '../shared/development-summary.js'
 
 const app = express()
@@ -273,6 +274,36 @@ app.get('/api/auth/me', async (request, response) => {
   const user = await userFromRequest(request)
   response.json({ user: user ? publicUser(user) : null })
 })
+app.put('/api/auth/profile', requireUser, async (request, response) => {
+  const name = typeof request.body?.name === 'string' ? request.body.name.trim() : ''
+  if (!name) return response.status(400).json({ error: 'Name is required' })
+
+  const currentPassword = typeof request.body?.currentPassword === 'string' ? request.body.currentPassword : ''
+  const newPassword = typeof request.body?.newPassword === 'string' ? request.body.newPassword : ''
+
+  if (newPassword && newPassword.length < 8) {
+    return response.status(400).json({ error: 'A new password of at least 8 characters is required' })
+  }
+
+  if (newPassword) {
+    const result = await pool.query('SELECT password_hash AS "passwordHash", salt FROM users WHERE id = $1', [request.user.id])
+    const credentials = result.rows[0]
+    if (!credentials || !validPassword(currentPassword, credentials)) {
+      return response.status(401).json({ error: 'Current password is incorrect' })
+    }
+    const nextCredentials = hashPassword(newPassword)
+    await pool.query(
+      'UPDATE users SET name = $1, password_hash = $2, salt = $3, must_change_password = FALSE WHERE id = $4',
+      [name, nextCredentials.hash, nextCredentials.salt, request.user.id],
+    )
+    const token = cookieValue(request, 'plan_vic_session')
+    await pool.query('DELETE FROM sessions WHERE user_id = $1 AND token <> $2', [request.user.id, token])
+  } else {
+    await pool.query('UPDATE users SET name = $1 WHERE id = $2', [name, request.user.id])
+  }
+
+  response.json({ user: publicUser({ ...request.user, name, mustChangePassword: false }) })
+})
 app.post('/api/auth/change-password', requireUser, async (request, response) => {
   const { currentPassword, newPassword } = request.body || {}
   if (typeof newPassword !== 'string' || newPassword.length < 8) return response.status(400).json({ error: 'A new password of at least 8 characters is required' })
@@ -523,7 +554,6 @@ async function renderMapImage(browser, base, overlay) {
     await page.close()
   }
 }
-function allowableWallOnBoundary(boundaryLength) { const bl = Number(boundaryLength) || 0; if (!bl) return ''; return +(10 + 0.25 * bl).toFixed(2) }
 function maxCoveragePercent(zone) { const z = String(zone || '').trim().toUpperCase(); if (z.startsWith('NRZ')) return 60; if (z.startsWith('GRZ')) return 65; if (z.startsWith('RGZ') || z.startsWith('MUZ') || z.startsWith('HCTZ')) return 70; return 60 }
 function maxCrossoverWidth(frontage) { const f = Number(frontage) || 0; if (!f) return ''; return +(f < 20 ? f * 0.4 : f * 0.33).toFixed(2) }
 function documentData(report) {
@@ -548,6 +578,7 @@ function documentData(report) {
   const wb = report.wallsOnBoundary || { compliant: false, count: '', walls: [], notes: '' }
   const sc = report.siteCoverageClause || { compliant: false, notes: '' }
   const ac = report.accessClause || { compliant: false, proposedWidth: '', treeEncroachmentPct: '', notes: '' }
+  const wallsOnBoundaryData = buildWallsOnBoundaryData(wb)
   const streetSetbackNotes = (ss.notes || '').trim() || 'Front setback compliant with planning controls.'
   const buildingHeightNotes = (bh.notes || '').trim() || 'Maximum height is below the requirement of the zoning.'
   const { sideRearBoundaries, sideRearSetbackRows } = buildSideRearSetbackData(srs.boundaries, srs.method)
@@ -582,16 +613,12 @@ function documentData(report) {
     sideRearSetbackRows,
     wallsOnBoundaryCompliant: complianceLabel(wb.compliant),
     wallsOnBoundaryAppealRights: appealRightsLabel(wb, true),
-    wallsOnBoundaryCount: wb.count || String((wb.walls || []).length),
-    wallsOnBoundaryNotes: (wb.notes || '').trim() || 'Total wall on boundary length is within the allowable distance.',
-    wallsOnBoundary: (wb.walls || []).map((wall) => ({
-      elevation: wall.elevation || '',
-      boundaryLength: wall.boundaryLength || '',
-      allowable: allowableWallOnBoundary(wall.boundaryLength),
-      achieved: wall.achieved || '',
-      averageHeight: wall.averageHeight || '',
-      maxHeight: wall.maxHeight || '',
-    })),
+    wallsOnBoundaryCount: wallsOnBoundaryData.count,
+    wallsOnBoundaryNone: wallsOnBoundaryData.none,
+    wallsOnBoundaryNotes: (wb.notes || '').trim() || (wallsOnBoundaryData.none
+      ? 'No walls are proposed on the boundary.'
+      : 'Total wall on boundary length is within the allowable distance.'),
+    wallsOnBoundary: wallsOnBoundaryData.walls,
     siteCoverageAchieved: siteCoveragePercent,
     siteCoverageAllowed: maxCoveragePercent(report.zone || ''),
     siteCoverageCompliant: complianceLabel(sc.compliant),

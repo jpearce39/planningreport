@@ -166,6 +166,7 @@ For your own reference if you replicate the logic in a Word template (otherwise 
 | --- | --- |
 | `{wallsOnBoundaryCompliant}` / `{wallsOnBoundaryAppealRights}` | Compliance and appeal-rights |
 | `{wallsOnBoundaryCount}` | Declared count (or, if empty, the number of wall cards added) |
+| `{wallsOnBoundaryNone}` | `true` when no walls on boundary are present |
 | `{wallsOnBoundaryNotes}` | Free-form notes (pre-filled with a default stating the wall-on-boundary length is within the allowable distance) |
 
 Wall loop, one entry per added wall, all measurements in metres:
